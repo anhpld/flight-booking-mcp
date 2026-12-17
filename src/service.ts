@@ -86,6 +86,8 @@ export interface PaymentInput {
 }
 
 export interface FlightOverride {
+  /** Admin input only: drop every override of the flight first. */
+  clear?: boolean;
   status?: "SCHEDULED" | "DELAYED" | "CANCELLED";
   delayMinutes?: number;
   gate?: string;
@@ -137,7 +139,17 @@ interface Booking {
   baggage: { passengerId: string; segmentId: string; extraKg: number; fee: number }[];
   payments: PaymentRecord[];
   tickets: { passengerId: string; ticketNumber: string }[];
-  refund?: { amount: number; createdAt: number; lines: { segmentId: string; passengerId: string; amount: number; rule: string }[] };
+  refund?: { amount: number; createdAt: number; lines: RefundLine[] };
+}
+
+export type RefundRule = "FLIGHT_CANCELLED" | "DEPARTED" | "REFUNDABLE" | "NON_REFUNDABLE";
+
+interface RefundLine {
+  segmentId: string;
+  passengerId: string;
+  amount: number;
+  ruleCode: RefundRule;
+  rule: string;
 }
 
 interface State {
@@ -589,7 +601,7 @@ export class BookingService {
     if (booking.status === "CANCELLED") throw new BookingError("ALREADY_CANCELLED", `Booking ${booking.pnr} is already cancelled.`);
     if (booking.status === "EXPIRED") throw new BookingError("BOOKING_EXPIRED", `Booking ${booking.pnr} has expired; there is nothing to cancel.`);
     const now = this.now();
-    const lines: { segmentId: string; passengerId: string; amount: number; rule: string }[] = [];
+    const lines: RefundLine[] = [];
     if (booking.status === "TICKETED") {
       for (const segment of booking.segments) {
         const flight = this.requireFlight(segment.flightId);
@@ -602,21 +614,26 @@ export class BookingService {
           );
           let amount: number;
           let rule: string;
+          let ruleCode: RefundRule;
           if (cancelledByAirline) {
             amount = line.total + extras;
+            ruleCode = "FLIGHT_CANCELLED";
             rule = "Flight cancelled by the airline: full refund including seats and baggage.";
           } else if (now >= flight.departureUtc) {
             amount = 0;
+            ruleCode = "DEPARTED";
             rule = "Segment already departed: no refund.";
           } else if (fare.refundable) {
             const fee = p.type === "INF" ? 0 : fare.refundFee;
             amount = Math.max(0, line.total - fee);
+            ruleCode = "REFUNDABLE";
             rule = `${fare.name} is refundable minus a ${fee} VND fee; seat and baggage fees are not refunded.`;
           } else {
             amount = line.vat + line.airportFee;
+            ruleCode = "NON_REFUNDABLE";
             rule = `${fare.name} is non-refundable: only taxes and airport fees are returned.`;
           }
-          lines.push({ segmentId: segment.segmentId, passengerId: p.id, amount, rule });
+          lines.push({ segmentId: segment.segmentId, passengerId: p.id, amount, ruleCode, rule });
         }
       }
       const paid = this.totals(booking).amountPaid;
@@ -678,7 +695,7 @@ export class BookingService {
 
   adminUpdateFlight(flightId: string, change: FlightOverride) {
     const flight = this.requireFlight(flightId);
-    const current = this.state.flightOverrides[flight.flightId] ?? {};
+    const current = change.clear ? {} : (this.state.flightOverrides[flight.flightId] ?? {});
     const next: FlightOverride = { ...current };
     if (change.status !== undefined) next.status = change.status;
     if (change.delayMinutes !== undefined) next.delayMinutes = change.delayMinutes;
@@ -688,10 +705,72 @@ export class BookingService {
     if (next.status === "DELAYED" && !next.delayMinutes) {
       throw new BookingError("INVALID_REQUEST", "Set delayMinutes > 0 when status is DELAYED.");
     }
-    this.state.flightOverrides[flight.flightId] = next;
+    if (next.gate === "") delete next.gate;
+    if (next.priceMultiplier === 1) delete next.priceMultiplier;
+    if (next.status === "SCHEDULED" && !next.delayMinutes) {
+      delete next.status;
+      delete next.delayMinutes;
+    }
+    if (Object.keys(next).length === 0) delete this.state.flightOverrides[flight.flightId];
+    else this.state.flightOverrides[flight.flightId] = next;
     this.save();
     const affected = this.state.bookings.filter((b) => (b.status === "HELD" || b.status === "TICKETED") && b.segments.some((s) => s.flightId === flight.flightId));
-    return { flight: this.flightSummary(flight), override: next, affectedBookings: affected.map((b) => b.pnr) };
+    return { flight: this.flightSummary(flight), override: this.state.flightOverrides[flight.flightId] ?? null, affectedBookings: affected.map((b) => b.pnr) };
+  }
+
+  /** Every flight of a route on a date, including cancelled and departed ones. */
+  adminListFlights(origin: string, destination: string, date: string) {
+    const from = this.resolveAirport(origin, "origin");
+    const to = this.resolveAirport(destination, "destination");
+    parseDate(date, "date");
+    return {
+      origin: from.code,
+      destination: to.code,
+      date,
+      routeExists: routeExists(from.code, to.code),
+      flights: flightsOn(from.code, to.code, date).map((f) => this.adminFlightRow(f)),
+    };
+  }
+
+  /** Flights that have at least one active (HELD/TICKETED) booking, soonest first. */
+  adminBookedFlights() {
+    this.sweepExpired();
+    const ids = new Set(this.activeBookings().flatMap((b) => b.segments.map((s) => s.flightId)));
+    return {
+      flights: [...ids]
+        .map((id) => this.requireFlight(id))
+        .sort((a, b) => a.departureUtc - b.departureUtc)
+        .map((f) => this.adminFlightRow(f)),
+    };
+  }
+
+  adminCancelBooking(pnr: string, reason?: string) {
+    const b = this.requireBooking(pnr);
+    return this.cancelBooking(b.pnr, b.passengers[0].lastName, reason ?? "Cancelled by admin");
+  }
+
+  /** Records an offline payment (bank transfer / e-wallet) for the balance due. */
+  adminPayBooking(pnr: string, method: "BANK_TRANSFER" | "EWALLET") {
+    const b = this.requireBooking(pnr);
+    return this.payBooking(b.pnr, b.passengers[0].lastName, { method });
+  }
+
+  private adminFlightRow(f: Flight) {
+    const active = this.activeBookings().filter((b) => b.segments.some((s) => s.flightId === f.flightId));
+    const fares = this.fareOptions(f, { adults: 1, children: 0, infants: 0 }).filter((o) => o.available);
+    return {
+      ...this.flightSummary(f),
+      bookable: this.isBookable(f),
+      override: this.state.flightOverrides[f.flightId] ?? null,
+      cabins: aircraftOf(f).cabins.map((c) => ({
+        cabin: c.cabin,
+        capacity: this.capacity(f, c.cabin),
+        seatsAvailable: this.availableSeats(f, c.cabin),
+      })),
+      lowestPricePerAdult: fares.length ? Math.min(...fares.map((o) => o.pricePerAdult)) : null,
+      bookings: active.map((b) => b.pnr),
+      passengers: sum(active.map((b) => b.passengers.length)),
+    };
   }
 
   adminStats() {

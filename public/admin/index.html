@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Quản trị đặt vé (mock)</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">✈ Quản trị đặt vé <span class="tag">MOCK</span></div>
+    <nav class="tabs">
+      <a href="#/" data-nav="dashboard">Tổng quan</a>
+      <a href="#/bookings" data-nav="bookings">Đặt chỗ</a>
+      <a href="#/flights" data-nav="flights">Chuyến bay</a>
+      <a href="#/system" data-nav="system">Hệ thống</a>
+    </nav>
+    <div class="clock" id="clock" title="Giờ của hệ thống giả lập (giờ Việt Nam)"></div>
+  </header>
+  <main id="view" class="container"><p class="muted">Đang tải…</p></main>
+
+  <dialog id="flight-dialog"></dialog>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js"></script>
+</body>
+</html>

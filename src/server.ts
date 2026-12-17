@@ -308,6 +308,7 @@ function registerAdminTools(server: McpServer, service: BookingService) {
         "Use it to simulate disruptions: bookings on a CANCELLED flight get a full refund when cancelled. Returns the affected PNRs.",
       inputSchema: {
         flightId: z.string(),
+        clear: z.boolean().optional().describe("Remove all earlier overrides first (back to the generated schedule)"),
         status: z.enum(["SCHEDULED", "DELAYED", "CANCELLED"]).optional(),
         delayMinutes: z.number().int().min(0).max(1440).optional(),
         gate: z.string().max(5).optional(),

@@ -1,16 +1,16 @@
 # flight-booking-mcp
 
-Hệ thống đặt vé máy bay **giả lập**, cung cấp dưới dạng **MCP server** để hệ thống khác (agent AI, service…) gọi qua tool.
-Không có giao diện: chỉ có API. Toàn bộ dữ liệu là giả. Hãng bay là hư cấu, sân bay là thật (Việt Nam + khu vực), tiền tệ VND.
+Hệ thống đặt vé máy bay **giả lập**, cung cấp dưới dạng **MCP server** để hệ thống khác (agent AI, service…) gọi qua tool,
+kèm **trang quản trị web** (Node.js/Express, cùng process, cùng dữ liệu). Toàn bộ dữ liệu là giả. Hãng bay là hư cấu, sân bay là thật (Việt Nam + khu vực), tiền tệ VND.
 
 ## Chạy
 
 ```bash
 npm install
 npm run build
-npm start                 # HTTP: http://127.0.0.1:3000/mcp  (Streamable HTTP, stateless)
-npm run start:stdio       # stdio (Claude Desktop, Cursor, MCP Inspector…)
-npm test                  # 19 test: nghiệp vụ + gọi thật qua MCP client
+npm start                 # HTTP: MCP ở http://127.0.0.1:3000/mcp, quản trị ở http://127.0.0.1:3000/admin/
+npm run start:stdio       # stdio (Claude Desktop, Cursor, MCP Inspector…), không có trang quản trị
+npm test                  # 22 test: nghiệp vụ, gọi thật qua MCP client, API quản trị qua HTTP
 npm run dev               # HTTP, tự reload khi sửa code
 ```
 
@@ -21,7 +21,8 @@ Biến môi trường:
 | `PORT` | `3000` | Cổng HTTP |
 | `HOST` | `127.0.0.1` | Đặt `0.0.0.0` để máy khác gọi được |
 | `MCP_AUTH_TOKEN` | (trống) | Nếu đặt, mọi request `/mcp` phải có `Authorization: Bearer <token>` |
-| `ENABLE_ADMIN_TOOLS` | `true` | `false` để ẩn các tool `admin_*` |
+| `ADMIN_PASSWORD` | (trống) | Nếu đặt, trang `/admin` yêu cầu đăng nhập: user `admin` + mật khẩu này. **Nên đặt khi `HOST=0.0.0.0`** |
+| `ENABLE_ADMIN_TOOLS` | `true` | `false` để ẩn các tool `admin_*` và tắt trang `/admin` |
 | `HOLD_MINUTES` | `30` | Thời gian giữ chỗ khi chưa thanh toán |
 | `DATA_FILE` | (trống) | File JSON lưu booking. Để trống thì chỉ lưu trong RAM, restart là mất |
 
@@ -29,7 +30,7 @@ Docker:
 
 ```bash
 docker build -t flight-booking-mcp .
-docker run -p 3000:3000 -e MCP_AUTH_TOKEN=secret -v $PWD/data:/app/data flight-booking-mcp
+docker run -p 3000:3000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -v $PWD/data:/app/data flight-booking-mcp
 ```
 
 Kết nối từ client MCP (stdio):
@@ -44,7 +45,33 @@ Kết nối từ client MCP (stdio):
 
 Qua HTTP: URL `http://<host>:3000/mcp`, kèm header `Authorization: Bearer <token>` nếu có đặt token.
 
-## Tool
+## Trang quản trị (`/admin/`)
+
+HTML/CSS/JS thuần (`public/admin/`), không cần build frontend. Gọi API JSON `/admin/api/*` của cùng server, nên mọi đặt chỗ do hệ thống khác tạo qua MCP hiện ngay ở đây.
+
+- **Tổng quan**: số đặt chỗ theo trạng thái, doanh thu đã thu/đã hoàn/thực thu, chuyến sắp bay có khách, chặng đặt nhiều, đặt chỗ mới nhất.
+- **Đặt chỗ**: tìm theo PNR, email, SĐT, tên; lọc theo trạng thái, chuyến bay; xem chi tiết (hành khách, chặng, ghế, hành lý, giao dịch, hoàn tiền từng dòng); **ghi nhận chuyển khoản** cho đặt chỗ còn nợ; **huỷ** (hoàn theo điều kiện vé).
+- **Chuyến bay**: xem lịch bay theo chặng + ngày (kể cả chuyến đã huỷ/đã bay) hoặc các chuyến có khách; mỗi chuyến có ghế trống, giá thấp nhất, số khách. Bấm "Quản lý" để **cho trễ, huỷ chuyến, đổi cổng, nhân giá**, khôi phục mặc định, xem sơ đồ ghế và các đặt chỗ trên chuyến.
+- **Hệ thống**: **tua đồng hồ** (+30 phút, +2 giờ, +1 ngày, +7 ngày, tuỳ ý, về giờ thật), xoá toàn bộ dữ liệu, thông tin kết nối MCP, bảng loại vé.
+
+API quản trị (cùng xác thực Basic):
+
+| Method | Đường dẫn | Việc |
+|---|---|---|
+| GET | `/admin/api/stats` | Thống kê + giờ hệ thống |
+| GET | `/admin/api/bookings?status=&query=&flightId=&limit=&offset=` | Danh sách đặt chỗ |
+| GET | `/admin/api/bookings/:pnr` | Chi tiết |
+| POST | `/admin/api/bookings/:pnr/pay` `{method: "BANK_TRANSFER"\|"EWALLET"}` | Ghi nhận thanh toán số còn nợ |
+| POST | `/admin/api/bookings/:pnr/cancel` `{reason?}` | Huỷ |
+| GET | `/admin/api/flights?origin=&destination=&date=` | Mọi chuyến của chặng trong ngày |
+| GET | `/admin/api/flights/booked` | Các chuyến đang có khách |
+| GET | `/admin/api/flights/:flightId/seats` | Sơ đồ ghế |
+| POST | `/admin/api/flights/:flightId` `{status?, delayMinutes?, gate?, priceMultiplier?, clear?}` | Chỉnh chuyến |
+| POST | `/admin/api/clock` `{advanceMinutes?, reset?}` | Tua đồng hồ |
+| POST | `/admin/api/reset` `{confirm: true}` | Xoá dữ liệu |
+| GET | `/admin/api/airports`, `/admin/api/fare-rules` | Dữ liệu tham chiếu |
+
+## Tool MCP
 
 | Tool | Việc |
 |---|---|
@@ -119,8 +146,11 @@ src/data.ts      dữ liệu tham chiếu: sân bay, hãng, loại vé, máy bay
 src/flights.ts   sinh lịch bay và chuyến bay tất định
 src/service.ts   nghiệp vụ: tìm, giá, ghế, booking, thanh toán, huỷ, admin, lưu file
 src/server.ts    khai báo tool MCP (zod schema + mô tả cho agent)
-src/http.ts      Streamable HTTP (Express), bearer token
-src/stdio.ts     stdio
+src/admin.ts     API quản trị /admin/api + phục vụ giao diện, Basic auth
+src/app.ts       ghép Express: /mcp (Streamable HTTP, bearer token), /admin, /health
+src/http.ts      đọc biến môi trường, chạy app.ts
+src/stdio.ts     MCP qua stdio
+public/admin/    giao diện quản trị (index.html, app.css, app.js)
 test/            node:test qua tsx
 ```
 
