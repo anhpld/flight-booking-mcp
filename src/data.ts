@@ -1,5 +1,5 @@
-// All reference data below is mock data. Airport codes/cities are real places;
-// the airlines are fictional.
+// Reference data. Airports are real; airline names are real but every flight,
+// schedule, price and booking in this system is mock data.
 
 export interface Airport {
   code: string;
@@ -62,8 +62,8 @@ export const HUBS = new Set(["HAN", "SGN", "DAD"]);
 export const INTL_GATEWAYS = new Set(["HAN", "SGN", "DAD", "CXR", "PQC", "HPH"]);
 
 export type Cabin = "ECONOMY" | "BUSINESS";
-export type FareCode = "ECO_LITE" | "ECO_STANDARD" | "ECO_FLEX" | "BUS_STANDARD" | "BUS_FLEX";
-export const FARE_CODES = ["ECO_LITE", "ECO_STANDARD", "ECO_FLEX", "BUS_STANDARD", "BUS_FLEX"] as const;
+export type FareCode = "ECO" | "STANDARD" | "BUSINESS";
+export const FARE_CODES = ["ECO", "STANDARD", "BUSINESS"] as const;
 
 export interface Airline {
   code: string;
@@ -75,9 +75,9 @@ export interface Airline {
 }
 
 export const AIRLINES: Airline[] = [
-  { code: "SM", name: "Sao Mai Airlines", ticketPrefix: "868", lowCost: false, fares: ["ECO_LITE", "ECO_STANDARD", "ECO_FLEX", "BUS_STANDARD", "BUS_FLEX"] },
-  { code: "MK", name: "Mekong Air", ticketPrefix: "787", lowCost: false, fares: ["ECO_LITE", "ECO_STANDARD", "ECO_FLEX", "BUS_STANDARD", "BUS_FLEX"] },
-  { code: "CD", name: "Canh Dieu Jet", ticketPrefix: "616", lowCost: true, fares: ["ECO_LITE", "ECO_STANDARD"] },
+  { code: "VN", name: "Vietnam Airlines", ticketPrefix: "738", lowCost: false, fares: ["ECO", "STANDARD", "BUSINESS"] },
+  { code: "QH", name: "Bamboo Airways", ticketPrefix: "926", lowCost: false, fares: ["ECO", "STANDARD", "BUSINESS"] },
+  { code: "VJ", name: "Vietjet Air", ticketPrefix: "978", lowCost: true, fares: ["ECO", "STANDARD", "BUSINESS"] },
 ];
 
 export const AIRLINE_BY_CODE = new Map(AIRLINES.map((a) => [a.code, a]));
@@ -102,11 +102,9 @@ export interface FareFamily {
 }
 
 export const FARE_FAMILIES: Record<FareCode, FareFamily> = {
-  ECO_LITE: { code: "ECO_LITE", name: "Economy Lite", cabin: "ECONOMY", priceFactor: 1, carryOnKg: 7, checkedBaggageKg: 0, refundable: false, refundFee: 0, changeable: true, changeFee: 500_000, seatSelection: "PAID", description: "Cheapest. Carry-on only, seats are paid, not refundable (only taxes and airport fees are returned)." },
-  ECO_STANDARD: { code: "ECO_STANDARD", name: "Economy Standard", cabin: "ECONOMY", priceFactor: 1.25, carryOnKg: 7, checkedBaggageKg: 20, refundable: true, refundFee: 500_000, changeable: true, changeFee: 300_000, seatSelection: "STANDARD_FREE", description: "20 kg checked bag, free standard seats, refundable with a fee." },
-  ECO_FLEX: { code: "ECO_FLEX", name: "Economy Flex", cabin: "ECONOMY", priceFactor: 1.6, carryOnKg: 10, checkedBaggageKg: 30, refundable: true, refundFee: 100_000, changeable: true, changeFee: 0, seatSelection: "FREE", description: "30 kg checked bag, any economy seat free, refundable with a small fee." },
-  BUS_STANDARD: { code: "BUS_STANDARD", name: "Business Standard", cabin: "BUSINESS", priceFactor: 2.8, carryOnKg: 14, checkedBaggageKg: 40, refundable: true, refundFee: 300_000, changeable: true, changeFee: 0, seatSelection: "FREE", description: "Business cabin, 40 kg checked, refundable with a fee." },
-  BUS_FLEX: { code: "BUS_FLEX", name: "Business Flex", cabin: "BUSINESS", priceFactor: 3.5, carryOnKg: 18, checkedBaggageKg: 50, refundable: true, refundFee: 0, changeable: true, changeFee: 0, seatSelection: "FREE", description: "Business cabin, 50 kg checked, fully refundable." },
+  ECO: { code: "ECO", name: "Eco", cabin: "ECONOMY", priceFactor: 1, carryOnKg: 7, checkedBaggageKg: 0, refundable: false, refundFee: 0, changeable: true, changeFee: 500_000, seatSelection: "PAID", description: "Cheapest. 7 kg carry-on only (no checked bag), seats are paid, not refundable (only taxes and airport fees are returned)." },
+  STANDARD: { code: "STANDARD", name: "Standard", cabin: "ECONOMY", priceFactor: 1.3, carryOnKg: 10, checkedBaggageKg: 20, refundable: true, refundFee: 300_000, changeable: true, changeFee: 200_000, seatSelection: "STANDARD_FREE", description: "10 kg carry-on + 20 kg checked bag, free standard seats, refundable with a fee." },
+  BUSINESS: { code: "BUSINESS", name: "Business", cabin: "BUSINESS", priceFactor: 2.8, carryOnKg: 14, checkedBaggageKg: 40, refundable: true, refundFee: 0, changeable: true, changeFee: 0, seatSelection: "FREE", description: "Business cabin. 14 kg carry-on + 40 kg checked bag, any seat free, fully refundable." },
 };
 
 export interface CabinLayout {
@@ -175,10 +173,3 @@ export const PEAK_PERIODS = [
   { from: "2027-01-28", to: "2027-02-14", factor: 1.5, name: "Tết Đinh Mùi" },
   { from: "2027-04-28", to: "2027-05-03", factor: 1.3, name: "30/4 – 1/5" },
 ];
-
-/** Card numbers that make mock payments fail (all pass the Luhn check). */
-export const TEST_CARDS: Record<string, { code: string; message: string }> = {
-  "4000000000000002": { code: "CARD_DECLINED", message: "The card was declined by the issuer." },
-  "4000000000009995": { code: "INSUFFICIENT_FUNDS", message: "The card has insufficient funds." },
-  "4000000000000119": { code: "PROCESSING_ERROR", message: "The payment gateway had a processing error. Try again." },
-};

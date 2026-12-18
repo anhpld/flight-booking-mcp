@@ -1,17 +1,19 @@
 # flight-booking-mcp
 
-Hệ thống đặt vé máy bay **giả lập**, cung cấp dưới dạng **MCP server** để hệ thống khác (agent AI, service…) gọi qua tool,
-kèm **trang quản trị web** (Node.js/Express, cùng process, cùng dữ liệu). Toàn bộ dữ liệu là giả. Hãng bay là hư cấu, sân bay là thật (Việt Nam + khu vực), tiền tệ VND.
+Hệ thống đặt vé máy bay **giả lập**, cung cấp dưới dạng **MCP server** để agent AI tư vấn và đặt vé cho khách như nhân viên phòng vé thật: tìm chuyến → khách chọn → hỏi thông tin hành khách, giấy tờ, hành lý, ghế → xác nhận → xuất vé.
+Kèm **trang web** (cùng process, cùng dữ liệu) có hai chế độ: **Khách hàng** (tìm chuyến, đặt vé, chọn ghế trên sơ đồ, xem vé đã đặt) và **Admin** (quản lý chuyến bay: đổi giờ bay, khoá ghế; đặt chỗ; xem ghế trống/đã bán).
+
+Hãng bay: **Vietnam Airlines** (VN), **Bamboo Airways** (QH), **Vietjet Air** (VJ, giá rẻ). Sân bay là thật (Việt Nam + khu vực). Lịch bay, giá, đặt chỗ đều là dữ liệu giả. Tiền tệ VND. **Không có thanh toán**: đặt xong là xác nhận và xuất vé ngay.
 
 ## Chạy
 
 ```bash
 npm install
 npm run build
-npm start                 # HTTP: MCP ở http://127.0.0.1:3000/mcp, quản trị ở http://127.0.0.1:3000/admin/
-npm run start:stdio       # stdio (Claude Desktop, Cursor, MCP Inspector…), không có trang quản trị
-npm test                  # 22 test: nghiệp vụ, gọi thật qua MCP client, API quản trị qua HTTP
+npm start                 # HTTP: trang web ở http://127.0.0.1:3000/, MCP ở /mcp
+npm run start:stdio       # stdio (Claude Desktop, Cursor, MCP Inspector…), không có trang web
 npm run dev               # HTTP, tự reload khi sửa code
+npm test                  # test nghiệp vụ, gọi thật qua MCP client, API khách và quản trị qua HTTP
 ```
 
 Biến môi trường:
@@ -21,10 +23,9 @@ Biến môi trường:
 | `PORT` | `3000` | Cổng HTTP |
 | `HOST` | `127.0.0.1` | Đặt `0.0.0.0` để máy khác gọi được |
 | `MCP_AUTH_TOKEN` | (trống) | Nếu đặt, mọi request `/mcp` phải có `Authorization: Bearer <token>` |
-| `ADMIN_PASSWORD` | (trống) | Nếu đặt, trang `/admin` yêu cầu đăng nhập: user `admin` + mật khẩu này. **Nên đặt khi `HOST=0.0.0.0`** |
-| `ENABLE_ADMIN_TOOLS` | `true` | `false` để ẩn các tool `admin_*` và tắt trang `/admin` |
-| `HOLD_MINUTES` | `30` | Thời gian giữ chỗ khi chưa thanh toán |
-| `DATA_FILE` | (trống) | File JSON lưu booking. Để trống thì chỉ lưu trong RAM, restart là mất |
+| `ADMIN_PASSWORD` | (trống) | Nếu đặt, API quản trị `/admin/api` yêu cầu đăng nhập (trình duyệt tự hỏi khi mở chế độ Admin): user `admin` + mật khẩu này. **Nên đặt khi `HOST=0.0.0.0`** |
+| `ENABLE_ADMIN` | `true` | `false` để tắt API quản trị và ẩn chế độ Admin |
+| `DATA_FILE` | `data/state.json` | File JSON lưu đặt chỗ và chuyến bay admin thêm (mặc định nằm trong thư mục dự án, dù chạy từ đâu). `memory` = chỉ lưu RAM, restart là mất |
 
 Docker:
 
@@ -45,112 +46,122 @@ Kết nối từ client MCP (stdio):
 
 Qua HTTP: URL `http://<host>:3000/mcp`, kèm header `Authorization: Bearer <token>` nếu có đặt token.
 
-## Trang quản trị (`/admin/`)
+## Trang web (`/`)
 
-HTML/CSS/JS thuần (`public/admin/`), không cần build frontend. Gọi API JSON `/admin/api/*` của cùng server, nên mọi đặt chỗ do hệ thống khác tạo qua MCP hiện ngay ở đây.
+HTML + JS thuần (`public/`), style bằng **Tailwind CSS** nạp qua CDN (`@tailwindcss/browser@4`, trình duyệt cần có mạng), không cần build frontend. Đường dẫn cũ `/admin/` chuyển về chế độ Admin. Nút chuyển **Khách hàng / Admin** ở góc phải thanh trên.
 
-- **Tổng quan**: số đặt chỗ theo trạng thái, doanh thu đã thu/đã hoàn/thực thu, chuyến sắp bay có khách, chặng đặt nhiều, đặt chỗ mới nhất.
-- **Đặt chỗ**: tìm theo PNR, email, SĐT, tên; lọc theo trạng thái, chuyến bay; xem chi tiết (hành khách, chặng, ghế, hành lý, giao dịch, hoàn tiền từng dòng); **ghi nhận chuyển khoản** cho đặt chỗ còn nợ; **huỷ** (hoàn theo điều kiện vé).
-- **Chuyến bay**: xem lịch bay theo chặng + ngày (kể cả chuyến đã huỷ/đã bay) hoặc các chuyến có khách; mỗi chuyến có ghế trống, giá thấp nhất, số khách. Bấm "Quản lý" để **cho trễ, huỷ chuyến, đổi cổng, nhân giá**, khôi phục mặc định, xem sơ đồ ghế và các đặt chỗ trên chuyến.
-- **Hệ thống**: **tua đồng hồ** (+30 phút, +2 giờ, +1 ngày, +7 ngày, tuỳ ý, về giờ thật), xoá toàn bộ dữ liệu, thông tin kết nối MCP, bảng loại vé.
+**Khách hàng** (gọi API công khai `/api`):
+- **Tìm chuyến bay**: **một chiều hoặc khứ hồi**, chặng, ngày đi (và ngày về), số người lớn/trẻ em/em bé → danh sách chuyến với giá từng loại vé (giá 1 người lớn và tổng cả đoàn). Khứ hồi: bước 1 chọn chuyến + loại vé chiều đi, bước 2 chọn chiều về (chuyến về phải cất cánh sau khi chiều đi hạ cánh ít nhất 60 phút).
+- **Đặt vé**: chọn loại vé (khứ hồi: mỗi chiều một loại vé) → nhập từng hành khách (danh xưng, họ và tên trong một ô, ngày sinh, quốc tịch, giấy tờ bắt buộc: CCCD hoặc hộ chiếu + số, hành lý thêm) → **chọn ghế trên sơ đồ** (xanh: trống, xám: đã có người, rộng chân có viền; phí ghế theo loại vé) ; khứ hồi chọn ghế từng chiều qua 2 tab Chiều đi / Chiều về → liên hệ → xem tạm tính → đặt. Khứ hồi là một mã đặt chỗ gồm 2 chặng. Xác nhận và xuất vé ngay.
+- **Vé của tôi**: tra cứu bằng mã đặt chỗ + họ; các vé đã đặt trên trình duyệt này được nhớ lại (localStorage).
+
+**Admin** (gọi `/admin/api`):
+- **Chuyến bay**: tìm theo chặng + ngày (mặc định HAN → SGN hôm nay), hiển thị giống trang khách (chỉ chuyến còn đặt được: chưa tới 45 phút trước giờ bay), kèm ghế trống, số khách, giá từ. Bấm **Sửa** ở một chuyến (mọi chuyến, kể cả chuyến hệ thống sinh): **đổi giờ khởi hành và thời gian bay** (ngày và chặng giữ nguyên; vé đã đặt hiển thị giờ mới), **khoá / mở từng ghế** trên sơ đồ (ghế khoá không bán; ghế đã có người thì không khoá được), bấm ghế khách đã chọn để mở đặt chỗ. **Thêm chuyến bay**; xoá chuyến admin thêm nếu chưa có đặt chỗ.
+- **Đặt chỗ**: tìm theo mã, email, SĐT, tên; lọc trạng thái, chuyến; xem chi tiết; **huỷ** (hoàn theo điều kiện vé). Cột "Kênh": Web hoặc Trợ lý AI (MCP).
+- **Hệ thống**: thông tin kết nối MCP, xoá toàn bộ dữ liệu, bảng hãng bay và loại vé.
+
+API khách hàng (không cần đăng nhập). **Tài liệu đầy đủ** (tham số, kiểu dữ liệu, ví dụ request/response, mã lỗi): mở **`/docs`**, ví dụ http://localhost:3000/docs. Nguồn là file OpenAPI 3.1 [`public/openapi.yaml`](public/openapi.yaml), tải ở `/openapi.yaml` để nhập vào Postman/Insomnia hoặc sinh code client.
+
+| Method | Đường dẫn | Việc |
+|---|---|---|
+| GET | `/api/info` | `{admin}`: server có bật quản trị không |
+| GET | `/api/airports` | Danh sách sân bay |
+| GET | `/api/fare-rules` | Hãng, loại vé, giá gói hành lý |
+| GET | `/api/flights?origin=&destination=&date=&adults=&children=&infants=` | Tìm chuyến còn đặt được (giá theo số khách) |
+| GET | `/api/flights/:flightId?adults=&children=&infants=` | Chi tiết một chuyến + các loại vé |
+| GET | `/api/flights/:flightId/seats` | Sơ đồ ghế: ghế trống/đã có người theo hàng, phí ghế theo loại vé |
+| POST | `/api/bookings` (giống input `create_booking`) | Đặt vé (kèm ghế, hành lý), trả về mã đặt chỗ + số vé |
+| GET | `/api/bookings/:pnr?name=` | Xem đặt chỗ (cần họ tên đầy đủ của một hành khách) |
 
 API quản trị (cùng xác thực Basic):
 
 | Method | Đường dẫn | Việc |
 |---|---|---|
-| GET | `/admin/api/stats` | Thống kê + giờ hệ thống |
 | GET | `/admin/api/bookings?status=&query=&flightId=&limit=&offset=` | Danh sách đặt chỗ |
 | GET | `/admin/api/bookings/:pnr` | Chi tiết |
-| POST | `/admin/api/bookings/:pnr/pay` `{method: "BANK_TRANSFER"\|"EWALLET"}` | Ghi nhận thanh toán số còn nợ |
 | POST | `/admin/api/bookings/:pnr/cancel` `{reason?}` | Huỷ |
-| GET | `/admin/api/flights?origin=&destination=&date=` | Mọi chuyến của chặng trong ngày |
-| GET | `/admin/api/flights/booked` | Các chuyến đang có khách |
-| GET | `/admin/api/flights/:flightId/seats` | Sơ đồ ghế |
-| POST | `/admin/api/flights/:flightId` `{status?, delayMinutes?, gate?, priceMultiplier?, clear?}` | Chỉnh chuyến |
-| POST | `/admin/api/clock` `{advanceMinutes?, reset?}` | Tua đồng hồ |
-| POST | `/admin/api/reset` `{confirm: true}` | Xoá dữ liệu |
+| GET | `/admin/api/flights?origin=&destination=&date=` | Các chuyến của chặng trong ngày, chỉ chuyến còn đặt được (kèm giá các loại vé) |
+| POST | `/admin/api/flights` `{airline, flightNumber, origin, destination, date, departureTime, durationMinutes?, aircraft?, basePrice?}` | Thêm chuyến |
+| DELETE | `/admin/api/flights/:flightId` | Xoá chuyến admin thêm (khi chưa có đặt chỗ) |
+| PATCH | `/admin/api/flights/:flightId` `{departureTime?, durationMinutes?}` | Đổi giờ khởi hành (HH:MM giờ địa phương) / thời gian bay của bất kỳ chuyến nào chưa khởi hành |
+| GET | `/admin/api/flights/:flightId/seats` | Sơ đồ ghế + `occupants` (ghế nào, khách nào, mã đặt chỗ nào) + `blockedSeats` |
+| POST | `/admin/api/flights/:flightId/seats/:seat` `{blocked}` | Khoá (`true`) / mở (`false`) một ghế |
 | GET | `/admin/api/airports`, `/admin/api/fare-rules` | Dữ liệu tham chiếu |
+| POST | `/admin/api/reset` `{confirm: true}` | Xoá toàn bộ đặt chỗ, chuyến admin thêm, giờ đã đổi và ghế đã khoá |
 
 ## Tool MCP
 
+MCP chỉ phục vụ khách: **đặt vé, tra cứu, huỷ vé** (7 tool). Không có đổi ghế hay mua thêm hành lý sau khi đặt.
+
 | Tool | Việc |
 |---|---|
-| `list_airports` | Danh sách sân bay, tìm theo mã/tên/thành phố (có dấu hay không dấu đều được: "Hà Nội", "sai gon") |
-| `search_flights` | Tìm chuyến bay một chiều hoặc khứ hồi (`returnDate`), lọc theo hạng/hãng/giá, sắp xếp theo giờ/giá/thời gian bay |
-| `get_flight` | Chi tiết một chuyến: số ghế còn từng khoang, giá từng loại vé theo số khách |
-| `get_flight_status` | Trạng thái theo số hiệu + ngày (đúng giờ/trễ/lên máy bay/đã cất cánh/huỷ, cổng) |
-| `get_seat_map` | Sơ đồ ghế: ghế trống/đã có người, cửa sổ/lối đi, hàng rộng chân, phí ghế theo loại vé |
-| `get_fare_rules` | Điều kiện các loại vé (hành lý, hoàn/đổi, chọn ghế) và cách tính giá |
-| `create_booking` | Tạo đặt chỗ → `HELD`, giữ ghế đến `holdExpiresAt`, chốt giá. Hỗ trợ `idempotencyKey` |
-| `get_booking` | Tra cứu theo PNR + họ của một hành khách |
-| `select_seats` | Chọn/đổi ghế |
-| `add_baggage` | Mua thêm hành lý ký gửi (10/15/20/30/40 kg) |
-| `pay_booking` | Thanh toán giả → `TICKETED`, xuất số vé |
-| `cancel_booking` | Huỷ, hoàn tiền theo điều kiện vé |
-| `admin_list_bookings` | Danh sách booking, lọc theo trạng thái/chuyến/PNR/email/tên |
-| `admin_get_booking` | Xem booking không cần họ |
-| `admin_update_flight` | Giả lập sự cố: trễ chuyến, huỷ chuyến, đổi cổng, nhân giá |
-| `admin_stats` | Thống kê số booking, doanh thu, chặng bán chạy |
-| `admin_time_travel` | Tua đồng hồ hệ thống (test hết hạn giữ chỗ, giá sát ngày bay…) |
-| `admin_reset` | Xoá toàn bộ booking và override |
+| `list_airports` | Danh sách sân bay, tìm theo mã/tên/thành phố (có dấu hoặc không) |
+| `search_flights` | Tìm chuyến một chiều hoặc khứ hồi (`returnDate`), lọc hãng/khoang/giá, sắp xếp. Mỗi chuyến có giá và hành lý của 3 hạng vé |
+| `get_flight` | Chi tiết chuyến, ghế trống từng khoang, giá các hạng vé theo số khách, **giá gói hành lý thêm** |
+| `get_seat_map` | Sơ đồ ghế: ghế trống/đã có người, phí ghế theo hạng vé |
+| `create_booking` | Đặt vé (một chiều, khứ hồi hoặc nối chặng). **`dryRun: true`** = kiểm tra hết thông tin và trả về tổng tiền chính xác mà chưa đặt; khách đồng ý thì gọi lại không có `dryRun` để xác nhận + xuất vé ngay |
+| `get_booking` | Xem đặt chỗ (mã đặt chỗ + họ tên đầy đủ của một hành khách) |
+| `cancel_booking` | Huỷ (sau khi khách xác nhận), tính tiền hoàn theo điều kiện vé |
 
-Kết quả luôn là JSON (dạng text). Khi lỗi nghiệp vụ: `isError: true` và `{ "error": { "code", "message", "details"? } }`, ví dụ `SOLD_OUT`, `BOOKING_EXPIRED`, `PAYMENT_FAILED`, `SEAT_TAKEN`, `PASSENGER_TYPE_MISMATCH`.
+Server gửi kèm `instructions` hướng dẫn agent hỏi khách theo đúng trình tự đặt vé thật. Kết quả luôn là JSON (dạng text). Khi lỗi nghiệp vụ: `isError: true` và `{ "error": { "code", "message", "details"? } }`, ví dụ `SOLD_OUT`, `SEAT_TAKEN`, `PASSENGER_TYPE_MISMATCH`, `INVALID_TITLE`, `DOCUMENT_REQUIRED`.
 Khi sai kiểu tham số (thiếu field, sai định dạng ngày), chính SDK MCP trả về lỗi text `MCP error -32602: Input validation error…`.
 
-Giờ bay là giờ địa phương của sân bay, có múi giờ (`2027-01-12T08:15:00+07:00`). Các mốc như `createdAt`, `holdExpiresAt` là UTC.
+Giờ bay là giờ địa phương của sân bay, có múi giờ (`2027-01-12T08:15:00+07:00`). Các mốc như `createdAt` là UTC.
 
-## Luồng điển hình
+## Luồng điển hình (agent)
 
 ```
-search_flights {origin:"HAN", destination:"SGN", departureDate:"2027-01-12", returnDate:"2027-01-15", adults:2}
-  → lấy flightId của chiều đi và chiều về
-create_booking {segments:[{flightId:"SM214-HAN-SGN-20270112", fareCode:"ECO_STANDARD"}, {...chiều về}],
-                passengers:[{type:"ADT", firstName:"Van An", lastName:"Nguyen", dateOfBirth:"1990-05-01"}, ...],
-                contact:{email:"a@example.com", phone:"0901234567"}}
-  → pnr "K7M2QX", status HELD, passenger P1.., segment S1..
-select_seats {pnr, lastName:"Nguyen", seats:[{passengerId:"P1", segmentId:"S1", seatNumber:"12A"}]}   (tuỳ chọn)
-pay_booking  {pnr, lastName:"Nguyen", method:"CARD", card:{number:"4111111111111111", holderName:"NGUYEN VAN AN", expiry:"12/29", cvv:"123"}}
-  → status TICKETED, mỗi hành khách có ticketNumber
-cancel_booking {pnr, lastName:"Nguyen"}  → refund theo điều kiện vé
+Khách: "Tôi muốn bay Hà Nội đi Sài Gòn ngày 12/1, 2 người lớn"
+search_flights {origin:"Hà Nội", destination:"Sài Gòn", departureDate:"2027-01-12", adults:2}
+  → liệt kê vài chuyến cho khách chọn (giờ, hãng, giá, hành lý)
+Khách chọn chuyến + hạng vé → agent hỏi từng hành khách: danh xưng, họ tên như trên giấy tờ, ngày sinh,
+  giấy tờ (nội địa: số CCCD; quốc tế: số hộ chiếu), có cần hành lý ký gửi thêm, muốn chọn ghế không;
+  rồi hỏi người liên hệ: SĐT (bắt buộc), tên, email (tuỳ chọn).
+create_booking {..., dryRun:true}
+  → kiểm tra hết, trả về tổng tiền chính xác, chưa đặt gì. Agent đọc lại tóm tắt + tổng tiền, khách đồng ý thì:
+create_booking {segments:[{flightId:"VN214-HAN-SGN-20270112", fareCode:"STANDARD"}],
+                passengers:[{type:"ADT", title:"MR", name:"Nguyễn Văn An", dateOfBirth:"1990-05-01",
+                             document:{type:"NATIONAL_ID", number:"001090012345"}, extraBaggageKg:10, seats:["12A"]}, ...],
+                contact:{name:"Nguyen Van An", phone:"0901234567"}, idempotencyKey:"..."}
+  → status CONFIRMED, pnr "K7M2QX", mỗi hành khách có ticketNumber, price.total
+get_booking / cancel_booking {pnr, name:"Nguyen Van An"}
 ```
-
-Mỗi booking trả về có `nextActions` gợi ý bước tiếp theo, tiện cho agent.
 
 ## Dữ liệu giả hoạt động thế nào
 
-- **Chuyến bay sinh tất định** từ (chặng, ngày): cùng chặng + ngày luôn ra cùng chuyến, cùng giờ, cùng ghế đã có người. Không cần database cho chuyến bay; chỉ booking và override admin được lưu. `flightId` = `số hiệu-đi-đến-ngày` (vd `SM214-HAN-SGN-20270112`).
+- **Chuyến bay sinh tất định** từ (chặng, ngày): cùng chặng + ngày luôn ra cùng chuyến, cùng giờ, cùng ghế đã có người. `flightId` = `số hiệu-đi-đến-ngày` (vd `VN214-HAN-SGN-20270112`). Ngoài ra admin có thể **thêm chuyến riêng** (lưu trong file dữ liệu); chuyến admin thêm bắt đầu trống ghế, có thể đặt giá cơ bản cố định.
 - **Mạng bay**: nội địa luôn qua HAN, SGN hoặc DAD (VII→BMV không có bay thẳng, kết quả rỗng sẽ giải thích); quốc tế từ HAN, SGN, DAD, CXR, PQC, HPH. HAN–SGN dày nhất (~20 chuyến/ngày), chặng lẻ có thể không bay mỗi ngày (kết quả rỗng gợi ý `alternativeDates`).
-- **Hãng** (hư cấu): `SM` Sao Mai Airlines và `MK` Mekong Air (đủ hạng), `CD` Canh Dieu Jet (giá rẻ, chỉ phổ thông, A320neo).
-- **Máy bay**: A321 (2 hàng thương gia + 28 hàng phổ thông), A320neo (180 ghế phổ thông), Boeing 787-9 cho chặng > 2500 km.
-- **Giá** = theo khoảng cách × giờ bay (cao điểm sáng/chiều, rẻ đêm) × số ngày đặt trước (≤3 ngày ×1.6, ≥45 ngày ×0.9) × cuối tuần × mùa cao điểm (cuối năm ×1.15, Tết 28/1–14/2/2027 ×1.5, 30/4 ×1.3) × độ đầy chuyến × hệ số loại vé. Trẻ em 75%, em bé 10%. Thuế: VAT 10% + phí sân bay (nội địa 100.000, quốc tế 450.000).
-- **Loại vé**: `ECO_LITE` (chỉ xách tay, không hoàn, ghế mất phí, đóng bán khi khoang gần đầy), `ECO_STANDARD` (20 kg, hoàn mất 500.000), `ECO_FLEX` (30 kg, hoàn mất 100.000), `BUS_STANDARD` (40 kg), `BUS_FLEX` (50 kg, hoàn miễn phí).
-- **Hành khách**: loại phải khớp tuổi vào ngày bay đầu (ADT ≥12, CHD 2–11, INF <2), em bé không nhiều hơn người lớn, tối đa 9 ghế. Tên tự bỏ dấu, viết hoa ("Nguyễn Văn An" → `NGUYEN` / `VAN AN`). Chặng quốc tế bắt buộc hộ chiếu còn hạn ≥ 6 tháng sau ngày bay cuối.
-- **Thanh toán giả**: `BANK_TRANSFER`, `EWALLET` luôn thành công. Thẻ phải qua Luhn:
+- **Hãng**: `VN` Vietnam Airlines, `QH` Bamboo Airways (A321, Boeing 787-9 cho chặng xa) và `VJ` Vietjet Air (giá rẻ hơn ~28%, A321). Cả ba bán đủ 3 hạng vé. Đầu số vé: 738, 926, 978.
+- **Máy bay**: A321 (2 hàng thương gia + 28 hàng phổ thông), A320neo (180 ghế phổ thông, chỉ khi admin chọn), Boeing 787-9 cho chặng > 2500 km.
+- **Giá** = theo khoảng cách × giờ bay (cao điểm sáng/chiều, rẻ đêm) × số ngày đặt trước (≤3 ngày ×1.6, ≥45 ngày ×0.9) × cuối tuần × mùa cao điểm (cuối năm ×1.15, Tết 28/1–14/2/2027 ×1.5, 30/4 ×1.3) × độ đầy chuyến × hệ số loại vé. Chuyến admin thêm có giá cơ bản thì dùng giá đó × hệ số loại vé. Trẻ em 75%, em bé 10%. Thuế: VAT 10% + phí sân bay (nội địa 100.000, quốc tế 450.000).
+- **Hạng vé** (3 hạng):
 
-  | Số thẻ | Kết quả |
-  |---|---|
-  | `4111111111111111` (hoặc thẻ hợp lệ bất kỳ) | Thành công |
-  | `4000000000000002` | `CARD_DECLINED` |
-  | `4000000000009995` | `INSUFFICIENT_FUNDS` |
-  | `4000000000000119` | `PROCESSING_ERROR` |
-  | hạn thẻ đã qua | `CARD_EXPIRED` |
+  | Mã | Khoang | Xách tay | Ký gửi | Hoàn vé | Phí đổi | Chọn ghế | Hệ số giá |
+  |---|---|---|---|---|---|---|---|
+  | `ECO` | Phổ thông | 7 kg | không có | Không (chỉ trả thuế, phí) | 500.000 | Mất phí | ×1 |
+  | `STANDARD` | Phổ thông | 10 kg | 20 kg | Có, phí 300.000 | 200.000 | Ghế thường miễn phí | ×1,3 |
+  | `BUSINESS` | Thương gia | 14 kg | 40 kg | Có, miễn phí | 0 | Miễn phí | ×2,8 |
 
-  Thanh toán lỗi được ghi lại, booking vẫn `HELD` để thử lại.
-- **Hoàn tiền**: vé hoàn được = giá vé − phí hoàn; vé không hoàn = chỉ trả thuế + phí sân bay; chuyến bị hãng huỷ (`admin_update_flight` status `CANCELLED`) = hoàn 100% kể cả ghế, hành lý; chặng đã bay = 0.
-- **Giữ chỗ** hết hạn sau `HOLD_MINUTES` (hoặc 45 phút trước giờ bay) → `EXPIRED`, ghế được nhả. Đặt chỗ/chọn ghế đóng 45 phút trước giờ bay.
+  `ECO` đóng bán khi khoang phổ thông gần đầy (>90%). Máy bay không có khoang thương gia (A320neo) thì không bán `BUSINESS`.
+- **Hành lý thêm**: gói 10/15/20/30/40 kg mỗi khách mỗi chặng (150.000–450.000, quốc tế ×2).
+- **Hành khách**: loại phải khớp tuổi vào ngày bay đầu (ADT ≥12, CHD 2–11, INF <2), danh xưng khớp loại (người lớn MR/MRS/MS, trẻ em/em bé MSTR/MISS), em bé không nhiều hơn người lớn, tối đa 9 ghế. Họ tên là **một trường `name`** (họ trước, như trên giấy tờ), tự bỏ dấu, viết hoa ("Nguyễn Văn An" → `NGUYEN VAN AN`). Tra cứu / huỷ cần mã đặt chỗ + họ tên đầy đủ của một hành khách (không phân biệt hoa thường, dấu). Vé lưu theo định dạng cũ (họ, tên tách riêng) bị bỏ khi khởi động. **Giấy tờ bắt buộc với mọi hành khách** (cả trẻ em, em bé; web và MCP như nhau): nội địa CCCD (9–12 số) hoặc hộ chiếu, quốc tế bắt buộc hộ chiếu (ngày hết hạn tuỳ chọn; nếu có thì phải còn ≥ 6 tháng sau ngày bay cuối).
+- **Hoàn tiền khi huỷ**: vé hoàn được = giá vé − phí hoàn; vé không hoàn = chỉ trả thuế + phí sân bay; chặng đã bay = 0; phí ghế, hành lý không hoàn.
+- Đặt chỗ, chọn ghế, mua hành lý đóng 45 phút trước giờ bay. Trạng thái chuyến tính theo giờ thật.
 
 ## Cấu trúc code
 
 ```
-src/data.ts      dữ liệu tham chiếu: sân bay, hãng, loại vé, máy bay, phí ghế/hành lý, mùa cao điểm, thẻ test
-src/flights.ts   sinh lịch bay và chuyến bay tất định
-src/service.ts   nghiệp vụ: tìm, giá, ghế, booking, thanh toán, huỷ, admin, lưu file
-src/server.ts    khai báo tool MCP (zod schema + mô tả cho agent)
-src/admin.ts     API quản trị /admin/api + phục vụ giao diện, Basic auth
-src/app.ts       ghép Express: /mcp (Streamable HTTP, bearer token), /admin, /health
+src/data.ts      dữ liệu tham chiếu: sân bay, hãng, loại vé, máy bay, phí ghế/hành lý, mùa cao điểm
+src/flights.ts   sinh lịch bay tất định + dựng chuyến admin thêm
+src/service.ts   nghiệp vụ: tìm, giá, ghế, đặt chỗ, hành lý, huỷ, chuyến admin, lưu file
+src/schemas.ts   zod schema dùng chung (input đặt vé) cho MCP và API khách
+src/server.ts    khai báo tool MCP (mô tả + instructions cho agent)
+src/web.ts       API khách /api (tìm, sơ đồ ghế, đặt vé, tra cứu)
+src/admin.ts     API quản trị /admin/api, Basic auth
+src/app.ts       ghép Express: trang web /, /api, /admin/api, /mcp (Streamable HTTP, bearer token), /health
 src/http.ts      đọc biến môi trường, chạy app.ts
 src/stdio.ts     MCP qua stdio
-public/admin/    giao diện quản trị (index.html, app.css, app.js)
+public/          trang web (index.html + app.js, Tailwind CDN), openapi.yaml + docs/ (tài liệu API khách hàng)
 test/            node:test qua tsx
 ```
 

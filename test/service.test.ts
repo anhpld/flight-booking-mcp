@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { BookingService } from "../src/service.js";
-import { BookingError, MINUTE } from "../src/util.js";
+import { BookingService, type PassengerInput } from "../src/service.js";
+import { BookingError, DAY } from "../src/util.js";
 import { adult, contact, makeService, pickFlight, tempFile, type Json } from "./helpers.js";
 
 const DATE = "2027-01-12";
@@ -11,16 +11,26 @@ function expectError(fn: () => unknown, code: string) {
   assert.throws(fn, (e: unknown) => e instanceof BookingError && e.code === code, `expected ${code}`);
 }
 
+const child = (given: string, family: string, dateOfBirth: string, title: "MSTR" | "MISS" = "MSTR") => ({ type: "CHD" as const, title, name: `${family} ${given}`, dateOfBirth, document: { type: "NATIONAL_ID" as const, number: "001218000456" } });
+const infant = (given: string, family: string, dateOfBirth: string, title: "MSTR" | "MISS" = "MISS") => ({ type: "INF" as const, title, name: `${family} ${given}`, dateOfBirth, document: { type: "NATIONAL_ID" as const, number: "001226000789" } });
+
+/** A free STANDARD economy seat row with at least n free letters. */
+function freeRow(service: BookingService, flightId: string, n = 1): Json {
+  const map: Json = service.getSeatMap(flightId);
+  return map.cabins.find((c: Json) => c.cabin === "ECONOMY").rows.find((r: Json) => r.category === "STANDARD" && r.available.length >= n);
+}
+
 describe("search", () => {
-  it("finds HAN-SGN flights, sorted, identical across instances", () => {
+  it("finds HAN-SGN flights of the three airlines, sorted, identical across instances", () => {
     const a: Json = makeService().service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: DATE });
     const b: Json = makeService().service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: DATE });
     assert.ok(a.outbound.flights.length >= 15, `trunk route should be busy, got ${a.outbound.flights.length}`);
     assert.deepEqual(a, b);
+    assert.deepEqual([...new Set(a.outbound.flights.map((f: Json) => f.airline.code))].sort(), ["QH", "VJ", "VN"]);
     const times = a.outbound.flights.map((f: Json) => f.departureTime);
     assert.deepEqual(times, [...times].sort());
     for (const f of a.outbound.flights) {
-      assert.match(f.flightId, /^[A-Z]{2}\d{3,4}-HAN-SGN-20270112$/);
+      assert.match(f.flightId, /^(VN|QH|VJ)\d{3,4}-HAN-SGN-20270112$/);
       assert.ok(f.arrivalTime > f.departureTime);
       for (const fare of f.fares) assert.equal(fare.pricePerAdult, fare.priceBreakdown.adult.baseFare + fare.priceBreakdown.adult.vat + fare.priceBreakdown.adult.airportFee);
     }
@@ -60,7 +70,8 @@ describe("search", () => {
     };
     assert.ok(cheapest("2027-02-04") > cheapest("2027-01-20") * 1.2);
     const biz: Json = service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: DATE, cabin: "BUSINESS" });
-    assert.ok(biz.outbound.flights.every((f: Json) => f.fares.every((x: Json) => x.cabin === "BUSINESS") && f.airline.code !== "CD"));
+    assert.ok(biz.outbound.flights.every((f: Json) => f.fares.every((x: Json) => x.cabin === "BUSINESS")));
+    assert.deepEqual([...new Set(biz.outbound.flights.map((f: Json) => f.airline.code))].sort(), ["QH", "VJ", "VN"], "all three airlines sell BUSINESS");
     const capped: Json = service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: DATE, maxPricePerAdult: 2_000_000 });
     assert.ok(capped.outbound.flights.every((f: Json) => f.lowestPricePerAdult <= 2_000_000));
   });
@@ -69,142 +80,120 @@ describe("search", () => {
     const { service } = makeService();
     const f = pickFlight(service, "HAN", "DAD", DATE);
     const status: Json = service.getFlightStatus(f.flightNumber, DATE);
-    assert.ok(status.flights.some((x: Json) => x.flightId === f.flightId));
+    assert.ok(status.flights.some((x: Json) => x.flightId === f.flightId && x.status === "SCHEDULED"));
   });
 });
 
-describe("booking flow", () => {
-  it("holds, seats, baggage, failed then successful payment, cancel with refund", () => {
+describe("booking", () => {
+  it("confirms at once with seats and baggage, then changes and cancels with refund", () => {
     const { service } = makeService();
     const out = pickFlight(service, "HAN", "SGN", DATE);
     const back = pickFlight(service, "SGN", "HAN", RETURN);
     const seatsBefore: Json = service.getFlight(out.flightId);
+    const row = freeRow(service, out.flightId, 2);
+    const backRow = freeRow(service, back.flightId);
 
     const booking: Json = service.createBooking({
       segments: [
-        { flightId: out.flightId, fareCode: "ECO_STANDARD" },
-        { flightId: back.flightId, fareCode: "ECO_LITE" },
+        { flightId: out.flightId, fareCode: "STANDARD" },
+        { flightId: back.flightId, fareCode: "ECO" },
       ],
       passengers: [
-        adult("Văn An", "Nguyễn"),
-        { ...adult("Thi Binh", "Tran", "1992-03-03"), title: "MRS" },
-        { type: "CHD", firstName: "Minh", lastName: "Nguyen", dateOfBirth: "2018-07-07" },
-        { type: "INF", firstName: "Bao", lastName: "Nguyen", dateOfBirth: "2026-01-01" },
+        { ...adult("Văn An", "Nguyễn"), seats: [`${row.row}${row.available[0]}`, `${backRow.row}${backRow.available[0]}`] },
+        { ...adult("Thi Binh", "Tran", "1992-03-03"), title: "MRS", extraBaggageKg: 20 },
+        { ...child("Minh", "Nguyen", "2018-07-07"), seats: [`${row.row}${row.available[1]}`.toLowerCase()] },
+        infant("Bao", "Nguyen", "2026-01-01"),
       ],
-      contact,
+      contact: { ...contact, name: "Nguyen Van An" },
     });
-    assert.equal(booking.status, "HELD");
+    assert.equal(booking.status, "CONFIRMED");
+    assert.equal(booking.channel, "MCP");
     assert.match(booking.pnr, /^[A-Z2-9]{6}$/);
-    assert.equal(booking.passengers[0].firstName, "VAN AN");
-    assert.equal(booking.passengers[0].lastName, "NGUYEN");
+    assert.equal(booking.passengers[0].name, "NGUYEN VAN AN");
+    assert.ok(booking.passengers.every((p: Json) => /^738\d{10}$/.test(p.ticketNumber)), "Vietnam Airlines ticket numbers");
     assert.equal(booking.price.lines.length, 8);
-    assert.equal(booking.price.total, booking.price.balanceDue);
-    assert.equal(booking.holdExpiresAt, new Date(Date.UTC(2026, 11, 17, 3, 30)).toISOString());
+    // Seats: free standard seat on STANDARD, paid on ECO. Baggage: 20 kg on both segments.
+    assert.deepEqual(booking.seats.map((s: Json) => [s.passengerId, s.segmentId, s.fee]), [["P1", "S1", 0], ["P1", "S2", 90_000], ["P3", "S1", 0]]);
+    assert.deepEqual(booking.extraBaggage.map((b: Json) => [b.passengerId, b.segmentId, b.extraKg, b.fee]), [["P2", "S1", 20, 250_000], ["P2", "S2", 20, 250_000]]);
+    assert.equal(booking.price.total, booking.price.baseFares + booking.price.taxesAndFees + 90_000 + 500_000);
 
-    // Held seats leave inventory (infant takes none).
+    // Booked seats leave inventory (infant takes none).
     const seatsAfter: Json = service.getFlight(out.flightId);
     assert.equal(seatsAfter.cabins.find((c: Json) => c.cabin === "ECONOMY").seatsAvailable, seatsBefore.cabins.find((c: Json) => c.cabin === "ECONOMY").seatsAvailable - 3);
 
-    // Seats: free standard seat on ECO_STANDARD, paid on ECO_LITE.
-    const map: Json = service.getSeatMap(out.flightId);
-    const eco = map.cabins.find((c: Json) => c.cabin === "ECONOMY");
-    const row = eco.rows.find((r: Json) => r.category === "STANDARD" && r.available.length >= 2);
-    const backMap: Json = service.getSeatMap(back.flightId);
-    const backRow = backMap.cabins.find((c: Json) => c.cabin === "ECONOMY").rows.find((r: Json) => r.category === "STANDARD" && r.available.length >= 1);
-    const seated: Json = service.selectSeats(booking.pnr, "nguyen", [
-      { passengerId: "P1", segmentId: "S1", seatNumber: `${row.row}${row.available[0]}` },
-      { passengerId: "P3", segmentId: "S1", seatNumber: `${row.row}${row.available[1]}`.toLowerCase() },
-      { passengerId: "P1", segmentId: "S2", seatNumber: `${backRow.row}${backRow.available[0]}` },
-    ]);
-    assert.deepEqual(seated.seats.map((s: Json) => s.fee), [0, 0, 90_000]);
-    expectError(() => service.selectSeats(booking.pnr, "Nguyen", [{ passengerId: "P4", segmentId: "S1", seatNumber: "20A" }]), "INFANT_NO_SEAT");
-    expectError(() => service.selectSeats(booking.pnr, "Nguyen", [{ passengerId: "P2", segmentId: "S1", seatNumber: "1A" }]), "WRONG_CABIN");
-    expectError(() => service.selectSeats(booking.pnr, "Nguyen", [{ passengerId: "P3", segmentId: "S1", seatNumber: "10A" }]), "SEAT_RESTRICTED");
-    expectError(() => service.selectSeats(booking.pnr, "Nguyen", [{ passengerId: "P2", segmentId: "S1", seatNumber: "99Z" }]), "INVALID_SEAT");
-
-    const bagged: Json = service.addBaggage(booking.pnr, "Tran", [{ passengerId: "P2", segmentId: "S2", extraKg: 20 }]);
-    assert.equal(bagged.price.baggageFees, 250_000);
-    expectError(() => service.addBaggage(booking.pnr, "Tran", [{ passengerId: "P2", segmentId: "S2", extraKg: 12 }]), "INVALID_BAGGAGE");
+    expectError(() => service.selectSeats(booking.pnr, "Nguyen Van An", [{ passengerId: "P4", segmentId: "S1", seatNumber: "20A" }]), "INFANT_NO_SEAT");
+    expectError(() => service.selectSeats(booking.pnr, "Nguyen Van An", [{ passengerId: "P2", segmentId: "S1", seatNumber: "1A" }]), "WRONG_CABIN");
+    expectError(() => service.selectSeats(booking.pnr, "Nguyen Van An", [{ passengerId: "P3", segmentId: "S1", seatNumber: "10A" }]), "SEAT_RESTRICTED");
+    expectError(() => service.selectSeats(booking.pnr, "Nguyen Van An", [{ passengerId: "P2", segmentId: "S1", seatNumber: "99Z" }]), "INVALID_SEAT");
+    expectError(() => service.addBaggage(booking.pnr, "Tran Thi Binh", [{ passengerId: "P2", segmentId: "S2", extraKg: 12 }]), "INVALID_BAGGAGE");
     expectError(() => service.getBooking(booking.pnr, "Le"), "BOOKING_NOT_FOUND");
+    expectError(() => service.getBooking(booking.pnr, "Nguyen"), "BOOKING_NOT_FOUND"); // the family name alone is not enough
+    assert.equal((service.getBooking(booking.pnr, "  nguyễn văn   AN ") as Json).pnr, booking.pnr);
 
-    const due = bagged.price.balanceDue;
-    assert.equal(due, bagged.price.total);
-    const card = { holderName: "NGUYEN VAN AN", expiry: "12/29", cvv: "123" };
-    expectError(() => service.payBooking(booking.pnr, "Nguyen", { method: "CARD", card: { ...card, number: "4000 0000 0000 0002" } }), "PAYMENT_FAILED");
-    expectError(() => service.payBooking(booking.pnr, "Nguyen", { method: "CARD", card: { ...card, number: "4111111111111112" } }), "INVALID_CARD");
-    expectError(() => service.payBooking(booking.pnr, "Nguyen", { method: "CARD", card: { ...card, number: "4111111111111111", expiry: "11/26" } }), "PAYMENT_FAILED");
-    expectError(() => service.payBooking(booking.pnr, "Nguyen", { method: "BANK_TRANSFER", amount: due - 1000 }), "AMOUNT_MISMATCH");
-    assert.equal((service.getBooking(booking.pnr, "Nguyen") as Json).status, "HELD");
+    const changed: Json = service.addBaggage(booking.pnr, "Tran Thi Binh", [{ passengerId: "P2", segmentId: "S2", extraKg: 0 }, { passengerId: "P1", segmentId: "S1", extraKg: 10 }]);
+    assert.equal(changed.price.baggageFees, 250_000 + 150_000);
 
-    const paid: Json = service.payBooking(booking.pnr, "Nguyen", { method: "CARD", amount: due, card: { ...card, number: "4111111111111111" } });
-    assert.equal(paid.payment.status, "SUCCEEDED");
-    assert.equal(paid.payment.cardLast4, "1111");
-    assert.equal(paid.booking.status, "TICKETED");
-    assert.equal(paid.booking.price.balanceDue, 0);
-    assert.equal(paid.booking.payments.length, 3); // declined + expired card + success (Luhn errors are not attempts)
-    assert.ok(paid.booking.passengers.every((p: Json) => /^868\d{10}$/.test(p.ticketNumber)));
-    expectError(() => service.payBooking(booking.pnr, "Nguyen", { method: "EWALLET" }), "NOTHING_TO_PAY");
-
-    // Extras after ticketing create a balance.
-    const upgraded: Json = service.addBaggage(booking.pnr, "Nguyen", [{ passengerId: "P1", segmentId: "S1", extraKg: 10 }]);
-    assert.equal(upgraded.price.balanceDue, 150_000);
-    expectError(() => service.addBaggage(booking.pnr, "Nguyen", [{ passengerId: "P1", segmentId: "S1", extraKg: 0 }]), "BAGGAGE_ALREADY_PAID");
-    service.payBooking(booking.pnr, "Nguyen", { method: "EWALLET" });
-
-    const cancelled: Json = service.cancelBooking(booking.pnr, "Nguyen", "change of plans");
+    const cancelled: Json = service.cancelBooking(booking.pnr, "Nguyen Van An", "change of plans");
     assert.equal(cancelled.status, "CANCELLED");
     const lines = cancelled.refund.lines;
     const fare = (seg: string, pax: string) => cancelled.price.lines.find((l: Json) => l.segmentId === seg && l.passengerId === pax);
-    // S1 ECO_STANDARD: refundable minus 500k (infant no fee). S2 ECO_LITE: taxes only.
-    assert.equal(lines.find((l: Json) => l.segmentId === "S1" && l.passengerId === "P1").amount, fare("S1", "P1").total - 500_000);
+    // S1 STANDARD: refundable minus 300k (infant no fee). S2 ECO: taxes only.
+    assert.equal(lines.find((l: Json) => l.segmentId === "S1" && l.passengerId === "P1").amount, fare("S1", "P1").total - 300_000);
     assert.equal(lines.find((l: Json) => l.segmentId === "S1" && l.passengerId === "P4").amount, fare("S1", "P4").total);
     assert.equal(lines.find((l: Json) => l.segmentId === "S2" && l.passengerId === "P2").amount, fare("S2", "P2").vat + fare("S2", "P2").airportFee);
-    assert.ok(cancelled.refund.amount < cancelled.price.amountPaid);
-    expectError(() => service.cancelBooking(booking.pnr, "Nguyen"), "ALREADY_CANCELLED");
+    assert.ok(cancelled.refund.amount < cancelled.price.total);
+    expectError(() => service.cancelBooking(booking.pnr, "Nguyen Van An"), "ALREADY_CANCELLED");
+    expectError(() => service.selectSeats(booking.pnr, "Nguyen Van An", [{ passengerId: "P1", segmentId: "S1", seatNumber: "20A" }]), "BOOKING_CANCELLED");
 
     // Inventory is back.
-    const released: Json = service.getFlight(out.flightId);
-    assert.deepEqual(released.cabins, seatsBefore.cabins);
+    assert.deepEqual((service.getFlight(out.flightId) as Json).cabins, seatsBefore.cabins);
   });
 
-  it("expires unpaid holds and releases their seats", () => {
-    const { service, advance } = makeService({ holdMinutes: 15 });
-    const f = pickFlight(service, "SGN", "DAD", DATE);
-    const before: Json = service.getFlight(f.flightId);
-    const b: Json = service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO_FLEX" }], passengers: [adult("An", "Le")], contact });
-    advance(14 * MINUTE);
-    assert.equal((service.getBooking(b.pnr, "Le") as Json).status, "HELD");
-    advance(2 * MINUTE);
-    assert.equal((service.getBooking(b.pnr, "Le") as Json).status, "EXPIRED");
-    expectError(() => service.payBooking(b.pnr, "Le", { method: "BANK_TRANSFER" }), "BOOKING_EXPIRED");
-    assert.deepEqual((service.getFlight(f.flightId) as Json).cabins, before.cabins);
-  });
-
-  it("admin time travel expires holds too", () => {
+  it("books nothing when a seat or baggage request is invalid", () => {
     const { service } = makeService();
     const f = pickFlight(service, "HAN", "SGN", DATE);
-    const b: Json = service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO_LITE" }], passengers: [adult("An", "Le")], contact });
-    const tt: Json = service.adminTimeTravel(31);
-    assert.equal(tt.holdsExpired, 1);
-    assert.equal((service.adminGetBooking(b.pnr) as Json).status, "EXPIRED");
+    const seg = [{ flightId: f.flightId, fareCode: "STANDARD" as const }];
+    expectError(() => service.createBooking({ segments: seg, passengers: [{ ...adult("An", "Le"), seats: ["99Z"] }], contact }), "INVALID_SEAT");
+    expectError(() => service.createBooking({ segments: seg, passengers: [{ ...adult("An", "Le"), seats: ["20A", "21A"] }], contact }), "INVALID_SEAT");
+    expectError(() => service.createBooking({ segments: seg, passengers: [{ ...adult("An", "Le"), extraBaggageKg: 12 }], contact }), "INVALID_BAGGAGE");
+    const row = freeRow(service, f.flightId);
+    const seat = `${row.row}${row.available[0]}`;
+    expectError(
+      () => service.createBooking({ segments: seg, passengers: [{ ...adult("An", "Le"), seats: [seat] }, { ...adult("Binh", "Le"), seats: [seat] }], contact }),
+      "SEAT_TAKEN",
+    );
+    assert.equal((service.adminListBookings({}) as Json).total, 0);
   });
 
   it("rejects bad passengers and documents", () => {
     const { service } = makeService();
     const f = pickFlight(service, "HAN", "SGN", DATE);
-    const seg = [{ flightId: f.flightId, fareCode: "ECO_LITE" as const }];
+    const seg = [{ flightId: f.flightId, fareCode: "ECO" as const }];
     expectError(() => service.createBooking({ segments: seg, passengers: [{ ...adult("Minh", "Pham", "2016-01-01") }], contact }), "PASSENGER_TYPE_MISMATCH");
-    expectError(() => service.createBooking({ segments: seg, passengers: [{ type: "CHD", firstName: "Minh", lastName: "Pham", dateOfBirth: "2016-01-01" }], contact }), "INVALID_PASSENGERS");
+    expectError(() => service.createBooking({ segments: seg, passengers: [child("Minh", "Pham", "2016-01-01")], contact }), "INVALID_PASSENGERS");
+    expectError(() => service.createBooking({ segments: seg, passengers: [{ ...adult("An", "Le"), title: "MSTR" }], contact }), "INVALID_TITLE");
+    expectError(() => service.createBooking({ segments: seg, passengers: [adult("An", "Le"), { ...child("Minh", "Le", "2018-01-01"), title: "MR" }], contact }), "INVALID_TITLE");
     expectError(() => service.createBooking({ segments: seg, passengers: [adult("An1", "Le")], contact }), "INVALID_NAME");
     expectError(() => service.createBooking({ segments: seg, passengers: [adult("An", "Le")], contact: { email: "nope", phone: "0901234567" } }), "INVALID_CONTACT");
-    expectError(() => service.createBooking({ segments: [{ flightId: "SM999-HAN-SGN-20270112", fareCode: "ECO_LITE" }], passengers: [adult("An", "Le")], contact }), "FLIGHT_NOT_FOUND");
+    const { document: _doc, ...noDoc } = adult("An", "Le");
+    expectError(() => service.createBooking({ segments: seg, passengers: [noDoc as PassengerInput], contact }), "DOCUMENT_REQUIRED");
+    const dry: Json = service.createBooking({ segments: seg, passengers: [adult("Dung", "Vo")], contact, dryRun: true, idempotencyKey: "k-dry" });
+    assert.equal(dry.dryRun, true);
+    assert.equal((service.adminListBookings({}) as Json).total, 0, "dry run stores nothing");
+    const noEmail: Json = service.createBooking({ segments: seg, passengers: [adult("Chi", "Pham")], contact: { phone: "0901234567" } });
+    assert.deepEqual(noEmail.contact, { phone: "0901234567" });
+    expectError(() => service.createBooking({ segments: [{ flightId: "VN999-HAN-SGN-20270112", fareCode: "ECO" }], passengers: [adult("An", "Le")], contact }), "FLIGHT_NOT_FOUND");
 
     const intl = pickFlight(service, "SGN", "ICN", DATE);
-    const iseg = [{ flightId: intl.flightId, fareCode: "BUS_FLEX" as const }];
+    const iseg = [{ flightId: intl.flightId, fareCode: "BUSINESS" as const }];
     expectError(() => service.createBooking({ segments: iseg, passengers: [adult("An", "Le")], contact }), "DOCUMENT_REQUIRED");
     expectError(
       () => service.createBooking({ segments: iseg, passengers: [{ ...adult("An", "Le"), document: { type: "PASSPORT", number: "C1234567", expiryDate: "2027-03-01" } }], contact }),
       "PASSPORT_EXPIRES_TOO_SOON",
+    );
+    assert.equal(
+      (service.createBooking({ segments: iseg, passengers: [{ ...adult("Binh", "Tran"), document: { type: "PASSPORT", number: "C7654321" } }], contact }) as Json).status,
+      "CONFIRMED",
     );
     const ok: Json = service.createBooking({
       segments: iseg,
@@ -221,82 +210,150 @@ describe("booking flow", () => {
     const out = pickFlight(service, "HAN", "SGN", DATE);
     const back = pickFlight(service, "SGN", "HAN", RETURN);
     expectError(
-      () => service.createBooking({ segments: [{ flightId: back.flightId, fareCode: "ECO_LITE" }, { flightId: out.flightId, fareCode: "ECO_LITE" }], passengers: [adult("An", "Le")], contact }),
+      () => service.createBooking({ segments: [{ flightId: back.flightId, fareCode: "ECO" }, { flightId: out.flightId, fareCode: "ECO" }], passengers: [adult("An", "Le")], contact }),
       "INVALID_ITINERARY",
     );
-    const lowCost: Json = (service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: DATE, airline: "CD" }) as Json).outbound.flights[0];
-    expectError(() => service.createBooking({ segments: [{ flightId: lowCost.flightId, fareCode: "BUS_FLEX" }], passengers: [adult("An", "Le")], contact }), "FARE_NOT_AVAILABLE");
+    const lowCost: Json = (service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: DATE, airline: "VJ" }) as Json).outbound.flights[0];
+    const narrow: Json = service.adminCreateFlight({ airline: "VJ", flightNumber: "1999", origin: "HAN", destination: "SGN", date: DATE, departureTime: "23:00", aircraft: "A20N" });
+    expectError(() => service.createBooking({ segments: [{ flightId: narrow.flightId, fareCode: "BUSINESS" }], passengers: [adult("An", "Le")], contact }), "FARE_NOT_AVAILABLE");
+    const vj: Json = service.createBooking({ segments: [{ flightId: lowCost.flightId, fareCode: "ECO" }], passengers: [adult("An", "Le")], contact });
+    assert.match(vj.passengers[0].ticketNumber, /^978/);
   });
 
   it("does not give one seat to two bookings", () => {
     const { service } = makeService();
     const f = pickFlight(service, "HAN", "SGN", DATE);
-    const seat = (service.getSeatMap(f.flightId) as Json).cabins[1].rows.find((r: Json) => r.category === "STANDARD" && r.available.length).row;
-    const letter = (service.getSeatMap(f.flightId) as Json).cabins[1].rows.find((r: Json) => r.row === seat).available[0];
-    const mk = () => service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO_FLEX" }], passengers: [adult("An", "Le")], contact }) as Json;
+    const row = freeRow(service, f.flightId);
+    const seat = `${row.row}${row.available[0]}`;
+    const mk = () => service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "STANDARD" }], passengers: [adult("An", "Le")], contact }) as Json;
     const a = mk();
     const b = mk();
-    service.selectSeats(a.pnr, "Le", [{ passengerId: "P1", segmentId: "S1", seatNumber: `${seat}${letter}` }]);
-    expectError(() => service.selectSeats(b.pnr, "Le", [{ passengerId: "P1", segmentId: "S1", seatNumber: `${seat}${letter}` }]), "SEAT_TAKEN");
+    service.selectSeats(a.pnr, "Le An", [{ passengerId: "P1", segmentId: "S1", seatNumber: seat }]);
+    expectError(() => service.selectSeats(b.pnr, "Le An", [{ passengerId: "P1", segmentId: "S1", seatNumber: seat }]), "SEAT_TAKEN");
     const map: Json = service.getSeatMap(f.flightId);
-    assert.ok(map.cabins[1].rows.find((r: Json) => r.row === seat).occupied.includes(letter));
+    assert.ok(map.cabins.find((c: Json) => c.cabin === "ECONOMY").rows.find((r: Json) => r.row === row.row).occupied.includes(row.available[0]));
   });
 
   it("replays idempotent creates", () => {
     const { service } = makeService();
     const f = pickFlight(service, "HAN", "SGN", DATE);
-    const input = { segments: [{ flightId: f.flightId, fareCode: "ECO_LITE" as const }], passengers: [adult("An", "Le")], contact, idempotencyKey: "order-42" };
+    const input = { segments: [{ flightId: f.flightId, fareCode: "ECO" as const }], passengers: [adult("An", "Le")], contact, idempotencyKey: "order-42" };
     const a: Json = service.createBooking(input);
     const b: Json = service.createBooking(input);
     assert.equal(a.pnr, b.pnr);
     assert.equal(b.idempotentReplay, true);
     assert.equal((service.adminListBookings({}) as Json).total, 1);
   });
+
+  it("closes booking 45 minutes before departure and shows flight status by time", () => {
+    const { service, advance } = makeService();
+    const today = "2026-12-17"; // T0 is 10:00 local
+    const later: Json = (service.searchFlights({ origin: "HAN", destination: "SGN", departureDate: today }) as Json).outbound.flights.at(-1);
+    const b: Json = service.createBooking({ segments: [{ flightId: later.flightId, fareCode: later.fares.find((x: Json) => x.available).fareCode }], passengers: [adult("An", "Le")], contact });
+    const depart = Date.parse(later.departureTime);
+    advance(depart - Date.parse("2026-12-17T10:00:00+07:00") - 30 * 60_000);
+    assert.equal((service.getBooking(b.pnr, "Le An") as Json).segments[0].status, "BOARDING");
+    expectError(() => service.addBaggage(b.pnr, "Le An", [{ passengerId: "P1", segmentId: "S1", extraKg: 10 }]), "FLIGHT_NOT_BOOKABLE");
+    advance(DAY);
+    assert.equal((service.getBooking(b.pnr, "Le An") as Json).segments[0].status, "ARRIVED");
+    assert.equal((service.cancelBooking(b.pnr, "Le An") as Json).refund.amount, 0);
+  });
 });
 
 describe("admin", () => {
-  it("airline cancellation refunds everything; delays show up in status", () => {
+  const flight = { airline: "QH", flightNumber: "2001", origin: "HAN", destination: "PQC", date: DATE, departureTime: "07:30" };
+
+  it("adds a flight that customers can search and book, priced from its base price", () => {
     const { service } = makeService();
-    const f = pickFlight(service, "HAN", "PQC", DATE);
-    const b: Json = service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO_LITE" }], passengers: [adult("An", "Le")], contact });
-    service.payBooking(b.pnr, "Le", { method: "BANK_TRANSFER" });
+    const row: Json = service.adminCreateFlight({ ...flight, basePrice: 1_000_000 });
+    assert.equal(row.flightId, "QH2001-HAN-PQC-20270112");
+    assert.equal(row.custom, true);
+    assert.equal(row.departureTime, "2027-01-12T07:30:00+07:00");
+    assert.equal(row.aircraft, "Airbus A321");
+    assert.equal(row.cabins.find((c: Json) => c.cabin === "ECONOMY").seatsAvailable, 168, "admin flights start empty");
 
-    const delayed: Json = service.adminUpdateFlight(f.flightId, { status: "DELAYED", delayMinutes: 90, gate: "B7" });
-    assert.equal(delayed.flight.status, "DELAYED");
-    assert.equal(delayed.flight.gate, "B7");
-    assert.deepEqual(delayed.affectedBookings, [b.pnr]);
-
-    service.adminUpdateFlight(f.flightId, { status: "CANCELLED" });
     const search: Json = service.searchFlights({ origin: "HAN", destination: "PQC", departureDate: DATE });
-    assert.ok(!search.outbound.flights.some((x: Json) => x.flightId === f.flightId), "cancelled flights are not offered");
-    const cancelled: Json = service.cancelBooking(b.pnr, "Le");
-    assert.equal(cancelled.refund.amount, cancelled.price.amountPaid);
+    const found = search.outbound.flights.find((f: Json) => f.flightId === row.flightId);
+    const lite = found.fares.find((x: Json) => x.fareCode === "ECO");
+    assert.equal(lite.priceBreakdown.adult.baseFare, 1_000_000);
+    assert.equal(found.fares.find((x: Json) => x.fareCode === "STANDARD").priceBreakdown.adult.baseFare, 1_300_000);
 
-    const stats: Json = service.adminStats();
-    assert.equal(stats.bookings.CANCELLED, 1);
-    assert.equal(stats.revenueVnd.net, 0);
+    expectError(() => service.adminCreateFlight(flight), "FLIGHT_EXISTS");
+    expectError(() => service.adminCreateFlight({ ...flight, flightNumber: "VN2001" }), "INVALID_FLIGHT_NUMBER");
+    expectError(() => service.adminCreateFlight({ ...flight, flightNumber: "2002", departureTime: "25:00" }), "INVALID_TIME");
+    expectError(() => service.adminCreateFlight({ ...flight, flightNumber: "2002", date: "2026-12-01" }), "DATE_IN_PAST");
+    expectError(() => service.adminCreateFlight({ ...flight, airline: "XX" }), "UNKNOWN_AIRLINE");
+
+    const b: Json = service.createBooking(
+      { segments: [{ flightId: row.flightId, fareCode: "STANDARD" }], passengers: [{ ...adult("An", "Le"), seats: ["3A"] }], contact },
+      "WEB",
+    );
+    assert.equal(b.channel, "WEB");
+    const seats: Json = service.adminSeatMap(row.flightId);
+    assert.deepEqual(seats.occupants, [{ seatNumber: "3A", pnr: b.pnr, passenger: "LE AN" }]);
+    assert.match(b.passengers[0].ticketNumber, /^926/);
+    const listed: Json = service.adminListFlights("HAN", "PQC", DATE);
+    assert.deepEqual(listed.flights.find((f: Json) => f.flightId === row.flightId).bookings, [b.pnr]);
+    expectError(() => service.adminDeleteFlight(row.flightId), "FLIGHT_HAS_BOOKINGS");
+    expectError(() => service.adminDeleteFlight(pickFlight(service, "HAN", "SGN", DATE).flightId), "NOT_DELETABLE");
   });
 
-  it("price multiplier affects new quotes", () => {
+  it("deletes an unused admin flight", () => {
+    const { service } = makeService();
+    const row: Json = service.adminCreateFlight(flight);
+    assert.deepEqual(service.adminDeleteFlight(row.flightId), { deleted: row.flightId });
+    expectError(() => service.getFlight(row.flightId), "FLIGHT_NOT_FOUND");
+  });
+
+  it("lets the admin change any flight's time and block seats", () => {
     const { service } = makeService();
     const f = pickFlight(service, "HAN", "SGN", DATE);
-    const before = (service.getFlight(f.flightId) as Json).fares[0].priceBreakdown.adult.baseFare;
-    service.adminUpdateFlight(f.flightId, { priceMultiplier: 2 });
-    const after = (service.getFlight(f.flightId) as Json).fares[0].priceBreakdown.adult.baseFare;
-    assert.ok(Math.abs(after - before * 2) <= 1000);
+    const row: Json = service.adminUpdateFlight(f.flightId, { departureTime: "23:10", durationMinutes: 150 });
+    assert.equal(row.departureTime, `${DATE}T23:10:00+07:00`);
+    assert.equal(row.durationMinutes, 150);
+    assert.equal(row.timeChanged, true);
+    assert.equal((service.getFlight(f.flightId) as Json).arrivalTime, "2027-01-13T01:40:00+07:00");
+    expectError(() => service.adminUpdateFlight(f.flightId, { departureTime: "9:00" }), "INVALID_TIME");
+
+    const map: Json = service.getSeatMap(f.flightId);
+    const eco = map.cabins.find((c: Json) => c.cabin === "ECONOMY");
+    const row1 = eco.rows.find((r: Json) => r.available.length > 0);
+    const seat = `${row1.row}${row1.available[0]}`;
+    const before = eco.seatsAvailable;
+    const blocked: Json = service.adminSetSeatBlocked(f.flightId, seat, true);
+    assert.deepEqual(blocked.blockedSeats, [seat]);
+    assert.equal(blocked.cabins.find((c: Json) => c.cabin === "ECONOMY").seatsAvailable, before - 1);
+    expectError(
+      () => service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO" }], passengers: [{ ...adult("An", "Le"), seats: [seat] }], contact }),
+      "SEAT_TAKEN",
+    );
+    const taken = `${row1.row}${eco.rows.find((r: Json) => r.row === row1.row).occupied[0] ?? ""}`;
+    if (taken.length > String(row1.row).length) expectError(() => service.adminSetSeatBlocked(f.flightId, taken, true), "SEAT_TAKEN");
+    assert.deepEqual((service.adminSetSeatBlocked(f.flightId, seat, false) as Json).blockedSeats, []);
   });
 
-  it("persists to a data file and resets", () => {
+  it("lists and filters bookings", () => {
+    const { service } = makeService();
+    const f = pickFlight(service, "HAN", "SGN", DATE);
+    const a: Json = service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO" }], passengers: [adult("An", "Le")], contact });
+    service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO" }], passengers: [adult("Binh", "Tran")], contact }, "WEB");
+    service.adminCancelBooking(a.pnr);
+    assert.equal((service.adminListBookings({ status: "CONFIRMED" }) as Json).total, 1);
+    assert.equal((service.adminListBookings({ query: "le an" }) as Json).bookings[0].pnr, a.pnr);
+    assert.equal((service.adminListBookings({ flightId: f.flightId }) as Json).total, 2);
+  });
+
+  it("persists bookings and admin flights to a data file and resets", () => {
     const file = tempFile("state.json");
     const first = makeService({ dataFile: file }).service;
-    const f = pickFlight(first, "HAN", "SGN", DATE);
-    const b: Json = first.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO_LITE" }], passengers: [adult("An", "Le")], contact });
-    first.payBooking(b.pnr, "Le", { method: "EWALLET" });
+    const row: Json = first.adminCreateFlight(flight);
+    const b: Json = first.createBooking({ segments: [{ flightId: row.flightId, fareCode: "ECO" }], passengers: [adult("An", "Le")], contact });
 
     const second = makeService({ dataFile: file }).service;
-    assert.equal((second.getBooking(b.pnr, "Le") as Json).status, "TICKETED");
-    second.adminReset();
+    assert.equal((second.getBooking(b.pnr, "Le An") as Json).status, "CONFIRMED");
+    assert.ok((second.adminListFlights("HAN", "PQC", DATE) as Json).flights.some((f: Json) => f.flightId === row.flightId));
+    assert.deepEqual(second.adminReset(), { reset: true, bookingsRemoved: 1, flightsRemoved: 1 });
     const third = new BookingService({ dataFile: file });
-    expectError(() => third.getBooking(b.pnr, "Le"), "BOOKING_NOT_FOUND");
+    expectError(() => third.getBooking(b.pnr, "Le An"), "BOOKING_NOT_FOUND");
   });
 });

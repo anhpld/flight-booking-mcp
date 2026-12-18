@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Đặt vé máy bay (mock)</title>
+  <!-- Tailwind v4, compiled in the browser: no build step. -->
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+  <style type="text/tailwindcss">
+    @layer base {
+      input:not([type=radio]):not([type=checkbox]), select {
+        @apply px-2.5 py-1.5 border border-slate-300 rounded-md bg-white text-sm text-slate-800 focus:outline-2 focus:outline-blue-200 focus:border-blue-600;
+      }
+      a { @apply text-blue-700 hover:underline; }
+    }
+    @layer components {
+      .card { @apply bg-white border border-slate-200 rounded-xl p-4 mb-4; }
+      .h2 { @apply text-[15px] font-semibold mb-3; }
+      .btn { @apply inline-flex items-center justify-center gap-1 px-3.5 py-1.5 rounded-md border border-slate-300 bg-white text-sm text-slate-800 cursor-pointer hover:bg-slate-100 hover:no-underline disabled:opacity-50 disabled:cursor-default; }
+      .btn-primary { @apply bg-blue-700 border-blue-700 text-white hover:bg-blue-800; }
+      .btn-danger { @apply text-red-700 border-red-300 hover:bg-red-50; }
+      .field { @apply flex flex-col gap-1 text-xs text-slate-500; }
+      .badge { @apply inline-block px-2 py-0.5 rounded-full text-xs font-medium whitespace-nowrap; }
+      .tbl { @apply w-full text-sm; }
+      .tbl th { @apply text-left text-xs font-medium text-slate-500 bg-slate-50 px-2.5 py-2 border-b border-slate-200; }
+      .tbl td { @apply px-2.5 py-2 border-b border-slate-200 align-top; }
+      .tbl tr[data-href] { @apply cursor-pointer hover:bg-slate-50; }
+      .muted { @apply text-slate-500; }
+      .seat { @apply w-7 h-6 shrink-0 rounded-t-md rounded-b-sm border text-[10px] flex items-center justify-center; }
+      .seat-free { @apply bg-emerald-50 border-emerald-300 text-emerald-800; }
+      button.seat-free { @apply cursor-pointer hover:bg-emerald-200; }
+      .seat-taken { @apply bg-slate-200 border-slate-300 text-slate-400; }
+      .seat-mine { @apply bg-blue-700 border-blue-700 text-white font-semibold cursor-pointer; }
+      .seat-booked { @apply bg-amber-100 border-amber-400 text-amber-900 cursor-pointer; }
+      .seat-blocked { @apply bg-slate-700 border-slate-700 text-white; }
+      button.seat-blocked { @apply cursor-pointer hover:bg-slate-500; }
+      .seat-xl { @apply ring-1 ring-offset-1 ring-blue-400; }
+    }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-800 text-sm">
+  <header class="sticky top-0 z-10 bg-slate-900 text-white">
+    <div class="max-w-6xl mx-auto px-4 py-2.5 flex flex-wrap items-center gap-x-6 gap-y-2">
+      <div class="font-semibold">✈ Đặt vé máy bay <span class="ml-1 text-[10px] bg-amber-400 text-slate-900 px-1.5 py-0.5 rounded">MOCK</span></div>
+      <nav class="flex gap-1 flex-wrap" id="tabs"></nav>
+      <nav class="flex bg-slate-800 rounded-lg p-0.5 ml-auto" id="modes">
+        <a href="#/search" data-mode="client" class="px-3 py-1 rounded-md text-slate-300 hover:no-underline">Khách hàng</a>
+        <a href="#/admin/flights" data-mode="admin" class="px-3 py-1 rounded-md text-slate-300 hover:no-underline">Admin</a>
+      </nav>
+    </div>
+  </header>
+  <main id="view" class="max-w-6xl mx-auto p-4 md:p-6"><p class="muted">Đang tải…</p></main>
+
+  <dialog id="dialog" class="m-auto p-0 rounded-xl w-[min(900px,95vw)] shadow-2xl backdrop:bg-slate-900/50"></dialog>
+  <div id="toast" role="status" aria-live="polite"
+    class="fixed bottom-5 left-1/2 -translate-x-1/2 px-4 py-2.5 rounded-lg text-white bg-slate-900 opacity-0 pointer-events-none transition-opacity max-w-[90vw]"></div>
+  <script src="app.js"></script>
+</body>
+</html>

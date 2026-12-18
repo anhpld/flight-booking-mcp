@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tài liệu API khách hàng · Đặt vé máy bay (mock)</title>
+</head>
+<body>
+  <!-- Renders ../openapi.yaml with Scalar (loaded from a CDN, no build step). -->
+  <div id="app"></div>
+  <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference@1"></script>
+  <script>
+    Scalar.createApiReference("#app", { url: "../openapi.yaml", hideClientButton: true, hideTestRequestButton: true, forceDarkModeState: "light", hideDarkModeToggle: true, showDeveloperTools: "never", agent: { disabled: true } });
+  </script>
+</body>
+</html>

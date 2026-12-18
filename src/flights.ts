@@ -1,6 +1,6 @@
 // Deterministic flight generation: the same route and date always yield the same
-// flights, so nothing needs to be stored except bookings and admin overrides.
-import { AIRCRAFT, AIRLINES, AIRPORT_BY_CODE, HUBS, INTL_GATEWAYS, PEAK_PERIODS, type Airline, type Airport } from "./data.js";
+// flights, so nothing needs to be stored except bookings and flights added by the admin.
+import { AIRCRAFT, AIRLINE_BY_CODE, AIRLINES, AIRPORT_BY_CODE, HUBS, INTL_GATEWAYS, PEAK_PERIODS, type Airline, type Airport } from "./data.js";
 import { DAY, HOUR, MINUTE, formatDate, hash32, parseDate, round5, seededRandom } from "./util.js";
 
 export interface ScheduledService {
@@ -31,6 +31,56 @@ export interface Flight {
   baseLoad: number;
   /** Per-flight price variation, around 1. */
   priceNoise: number;
+  /** Added by the admin (not generated). */
+  custom?: boolean;
+  /** Admin-set base fare of the cheapest fare per adult (VND, before tax); replaces the pricing formula. */
+  basePrice?: number;
+}
+
+/** A flight added by the admin, as stored. */
+export interface CustomFlightDef {
+  flightNumber: string;
+  airline: string;
+  origin: string;
+  destination: string;
+  /** Local departure date, YYYY-MM-DD. */
+  date: string;
+  /** Local departure time, HH:MM. */
+  departureTime: string;
+  durationMinutes: number;
+  aircraft: string;
+  basePrice?: number;
+  createdAt: number;
+}
+
+export function buildCustomFlight(d: CustomFlightDef): Flight {
+  const a = AIRPORT_BY_CODE.get(d.origin)!;
+  const b = AIRPORT_BY_CODE.get(d.destination)!;
+  const [hh, mm] = d.departureTime.split(":").map(Number);
+  const departureUtc = parseDate(d.date, "date") + (hh * 60 + mm) * MINUTE - a.utcOffset * HOUR;
+  return {
+    flightId: makeFlightId(d.flightNumber, d.origin, d.destination, d.date),
+    flightNumber: d.flightNumber,
+    airline: AIRLINE_BY_CODE.get(d.airline)!,
+    origin: a,
+    destination: b,
+    date: d.date,
+    departureUtc,
+    arrivalUtc: departureUtc + d.durationMinutes * MINUTE,
+    durationMinutes: d.durationMinutes,
+    distanceKm: distanceKm(a, b),
+    aircraft: d.aircraft,
+    international: a.countryCode !== b.countryCode,
+    baseLoad: 0,
+    priceNoise: 1,
+    custom: true,
+    ...(d.basePrice ? { basePrice: d.basePrice } : {}),
+  };
+}
+
+/** Block time the generator uses for a route, in minutes. */
+export function defaultDurationMinutes(a: Airport, b: Airport): number {
+  return round5((distanceKm(a, b) / 800) * 60 + 30);
 }
 
 export function distanceKm(a: Airport, b: Airport): number {
@@ -85,7 +135,7 @@ export function routeSchedule(origin: string, destination: string): ScheduledSer
       const base = 100 + (hash32(`${airline.code}${key}`) % 440) * 2;
       const daily = count > 2 || rand() < 0.65;
       const days = daily ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4, 5, 6].filter(() => rand() < 0.6);
-      const aircraft = airline.lowCost ? "A20N" : dist > 2500 ? "B789" : "A321";
+      const aircraft = !airline.lowCost && dist > 2500 ? "B789" : "A321";
       for (let i = 0; i < count; i++) {
         // Spread departures between 05:30 and 22:30 local time.
         const departureMinutes = round5(330 + (i + rand()) * (1020 / count));
@@ -113,7 +163,7 @@ export function makeFlightId(flightNumber: string, origin: string, destination: 
   return `${flightNumber}-${origin}-${destination}-${date.replace(/-/g, "")}`;
 }
 
-const FLIGHT_ID_RE = /^([A-Z]{2}\d{3,4})-([A-Z]{3})-([A-Z]{3})-(\d{4})(\d{2})(\d{2})$/;
+export const FLIGHT_ID_RE = /^([A-Z]{2}\d{3,4})-([A-Z]{3})-([A-Z]{3})-(\d{4})(\d{2})(\d{2})$/;
 
 /** All flights of a route on a local departure date. */
 export function flightsOn(origin: string, destination: string, date: string): Flight[] {
@@ -124,7 +174,7 @@ export function flightsOn(origin: string, destination: string, date: string): Fl
   if (!a || !b) return [];
   const dist = distanceKm(a, b);
   const international = a.countryCode !== b.countryCode;
-  const durationMinutes = round5((dist / 800) * 60 + 30);
+  const durationMinutes = defaultDurationMinutes(a, b);
   const weekend = weekday === 0 || weekday === 5 || weekday === 6;
   const peak = peakFactor(date).factor;
   return routeSchedule(origin, destination)

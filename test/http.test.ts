@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import type { AddressInfo } from "node:net";
 import { after, before, describe, it } from "node:test";
 import { createApp } from "../src/app.js";
-import { adult, contact, makeService, pickFlight, type Json } from "./helpers.js";
+import { adult, contact, makeService, type Json } from "./helpers.js";
 
-describe("HTTP app (MCP + admin API)", () => {
+describe("HTTP app (MCP + web API + admin API)", () => {
   const { service } = makeService();
   const app = createApp(service, { host: "127.0.0.1", mcpToken: "tok", admin: true, adminPassword: "pw" });
   let base = "";
@@ -18,25 +18,81 @@ describe("HTTP app (MCP + admin API)", () => {
   after(() => close());
 
   const auth = { Authorization: `Basic ${Buffer.from("admin:pw").toString("base64")}` };
-  const admin = async (path: string, body?: unknown) => {
+  const admin = async (path: string, body?: unknown, method?: string) => {
     const res = await fetch(`${base}/admin/api${path}`, {
-      method: body ? "POST" : "GET",
+      method: method ?? (body ? "POST" : "GET"),
       headers: { ...auth, ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     return { status: res.status, body: (await res.json()) as Json };
   };
 
-  it("protects /admin and /mcp", async () => {
-    assert.equal((await fetch(`${base}/admin/`)).status, 401);
-    assert.equal((await fetch(`${base}/admin/api/stats`)).status, 401);
-    const page = await fetch(`${base}/admin/`, { headers: auth });
+  const web = async (path: string, body?: unknown) => {
+    const res = await fetch(`${base}/api${path}`, {
+      method: body ? "POST" : "GET",
+      headers: body ? { "Content-Type": "application/json" } : {},
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    return { status: res.status, body: (await res.json()) as Json };
+  };
+
+  it("serves the page publicly and protects /admin/api and /mcp", async () => {
+    const page = await fetch(`${base}/`);
     assert.equal(page.status, 200);
-    assert.match(await page.text(), /Quản trị đặt vé/);
-    const redirect = await fetch(`${base}/admin`, { headers: auth, redirect: "manual" });
-    assert.equal(redirect.status, 301);
+    assert.match(await page.text(), /Đặt vé máy bay/);
+    assert.equal((await fetch(`${base}/admin/`, { redirect: "manual" })).headers.get("location"), "/#/admin/flights");
+    assert.equal((await fetch(`${base}/admin/api/bookings`)).status, 401);
+    assert.equal((await admin("/bookings")).status, 200);
+    assert.deepEqual((await web("/info")).body, { admin: true });
     const mcp = await fetch(`${base}/mcp`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
     assert.equal(mcp.status, 401);
+  });
+
+  it("serves the customer API docs, covering every /api route", async () => {
+    assert.equal((await fetch(`${base}/docs/`)).status, 200);
+    const spec = await (await fetch(`${base}/openapi.yaml`)).text();
+    const documented = [...spec.matchAll(/^  (\/api\/\S+):$/gm)].map((m) => m[1].replace(/\{(\w+)\}/g, ":$1")).sort();
+    const { webRouter } = await import("../src/web.js");
+    const routes = (webRouter(service, { admin: true }).stack as Json[])
+      .filter((l) => l.route)
+      .map((l) => `/api${l.route.path}`)
+      .sort();
+    assert.deepEqual(documented, [...new Set(routes)]);
+  });
+
+  it("lets a customer search, see seats, book and look up a booking", async () => {
+    const search = await web("/flights?origin=HAN&destination=SGN&date=2027-01-12&adults=2");
+    assert.equal(search.status, 200);
+    const f = search.body.flights.find((x: Json) => x.airline.code === "VN" && x.fares.every((o: Json) => o.available));
+    assert.ok(f);
+    assert.equal(search.body.flights[0].fares[0].totalPrice, search.body.flights[0].fares[0].pricePerAdult * 2);
+    assert.equal((await web("/flights?origin=XXX&destination=SGN&date=2027-01-12")).status, 400);
+    assert.equal((await web(`/flights/${f.flightId}?adults=2`)).body.flightId, f.flightId);
+    const map = await web(`/flights/${f.flightId}/seats`);
+    const eco = map.body.cabins.find((c: Json) => c.cabin === "ECONOMY");
+    const row = eco.rows.find((r: Json) => r.available.length >= 2);
+    const seat = `${row.row}${row.available[0]}`;
+
+    const bad = await web("/bookings", { segments: [{ flightId: f.flightId, fareCode: "ECO" }], passengers: [{ type: "ADT", name: "An" }], contact });
+    assert.equal(bad.status, 400);
+    assert.equal(bad.body.error.code, "INVALID_REQUEST");
+    const booked = await web("/bookings", {
+      segments: [{ flightId: f.flightId, fareCode: "STANDARD" }],
+      passengers: [{ ...adult("An", "Nguyễn"), seats: [seat], extraBaggageKg: 10 }],
+      contact,
+    });
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    assert.equal(booked.body.channel, "WEB");
+    const pnr = booked.body.pnr;
+    const after = await web(`/flights/${f.flightId}/seats`);
+    assert.ok(after.body.cabins.find((c: Json) => c.cabin === "ECONOMY").rows.find((r: Json) => r.row === row.row).occupied.includes(row.available[0]));
+
+    const found = await web(`/bookings/${pnr}?name=nguyen an`);
+    assert.equal(found.status, 200);
+    assert.equal(found.body.seats[0].seatNumber, seat);
+    assert.equal((await web(`/bookings/${pnr}?name=Nguyen`)).status, 404);
+    assert.equal((await admin(`/flights/${f.flightId}/seats`)).body.occupants[0].pnr, pnr);
+    assert.equal((await web("/nope")).status, 404);
   });
 
   it("serves MCP with the bearer token", async () => {
@@ -47,39 +103,44 @@ describe("HTTP app (MCP + admin API)", () => {
     });
     assert.equal(res.status, 200);
     const json = (await res.json()) as Json;
-    assert.ok(json.result.tools.length >= 18);
+    assert.equal(json.result.tools.length, 7);
   });
 
-  it("lets the admin manage flights and bookings", async () => {
-    const f = pickFlight(service, "HAN", "SGN", "2027-01-12");
-    const b: Json = service.createBooking({ segments: [{ flightId: f.flightId, fareCode: "ECO_LITE" }], passengers: [adult("An", "Le")], contact });
+  it("lets the admin add flights and manage bookings", async () => {
+    const created = await admin("/flights", { airline: "VJ", flightNumber: "1234", origin: "SGN", destination: "DAD", date: "2027-01-12", departureTime: "21:15" });
+    assert.equal(created.status, 200, JSON.stringify(created.body));
+    const flightId = created.body.flightId;
+    assert.equal(flightId, "VJ1234-SGN-DAD-20270112");
+    assert.equal((await admin("/flights", { airline: "VJ", flightNumber: "1234", origin: "SGN", destination: "DAD", date: "2027-01-12", departureTime: "21:15" })).status, 409);
+    const moved = await admin(`/flights/${flightId}`, { departureTime: "22:00" }, "PATCH");
+    assert.equal(moved.body.departureTime, "2027-01-12T22:00:00+07:00", JSON.stringify(moved.body));
+    const blocked = await admin(`/flights/${flightId}/seats/5D`, { blocked: true });
+    assert.deepEqual(blocked.body.blockedSeats, ["5D"]);
+    const route = await admin("/flights?origin=SGN&destination=DAD&date=2027-01-12");
+    assert.ok(route.body.flights.some((x: Json) => x.flightId === flightId && x.custom));
 
-    const flights = await admin("/flights?origin=HAN&destination=SGN&date=2027-01-12");
-    const row = flights.body.flights.find((x: Json) => x.flightId === f.flightId);
-    assert.deepEqual(row.bookings, [b.pnr]);
+    const booked = await web("/bookings", {
+      segments: [{ flightId, fareCode: "STANDARD" }],
+      passengers: [{ ...adult("An", "Le"), extraBaggageKg: 15, seats: ["5C"] }],
+      contact,
+    });
+    assert.equal(booked.status, 200, JSON.stringify(booked.body));
+    assert.equal(booked.body.seats[0].seatNumber, "5C");
+    const pnr = booked.body.pnr;
 
-    const paid = await admin(`/bookings/${b.pnr}/pay`, { method: "BANK_TRANSFER" });
-    assert.equal(paid.body.booking.status, "TICKETED");
-
-    const upd = await admin(`/flights/${f.flightId}`, { status: "CANCELLED" });
-    assert.equal(upd.body.flight.status, "CANCELLED");
-    assert.deepEqual((await admin("/flights/booked")).body.flights.map((x: Json) => x.flightId), [f.flightId]);
-
-    const cancelled = await admin(`/bookings/${b.pnr}/cancel`, { reason: "test" });
-    assert.equal(cancelled.body.refund.amount, cancelled.body.price.amountPaid);
-    assert.equal(cancelled.body.refund.lines[0].ruleCode, "FLIGHT_CANCELLED");
-
-    const restored = await admin(`/flights/${f.flightId}`, { clear: true });
-    assert.equal(restored.body.override, null);
+    assert.equal((await admin(`/flights/${flightId}`, undefined, "DELETE")).status, 409);
+    const cancelled = await admin(`/bookings/${pnr}/cancel`, { reason: "test" });
+    assert.equal(cancelled.body.status, "CANCELLED");
+    assert.equal(cancelled.body.refund.lines[0].ruleCode, "REFUNDABLE");
 
     const list = await admin("/bookings?status=CANCELLED");
     assert.equal(list.body.total, 1);
     assert.equal((await admin("/bookings/ZZZZZZ")).status, 404);
     assert.equal((await admin("/flights?origin=XXX&destination=SGN&date=2027-01-12")).status, 400);
+    assert.equal((await admin("/clock", { advanceMinutes: 60 })).status, 404);
+    assert.equal((await admin("/bookings", { segments: [] })).status, 404);
 
-    const clock = await admin("/clock", { advanceMinutes: 60 });
-    assert.equal(clock.body.clockOffsetMinutes, 60);
     assert.equal((await admin("/reset", {})).status, 400);
-    assert.equal((await admin("/reset", { confirm: true })).body.bookingsRemoved, 1);
+    assert.deepEqual((await admin("/reset", { confirm: true })).body, { reset: true, bookingsRemoved: 2, flightsRemoved: 1 });
   });
 });

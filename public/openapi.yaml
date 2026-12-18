@@ -1,0 +1,466 @@
+openapi: 3.1.0
+info:
+  title: API đặt vé máy bay (mock) · khách hàng
+  version: 1.0.0
+  description: |
+    API công khai cho phía khách hàng: tìm chuyến, xem chi tiết và sơ đồ ghế, đặt vé, tra cứu vé.
+    Không cần đăng nhập. Dữ liệu là giả lập (lịch bay, giá), tiền tệ VND.
+
+    **Quy ước chung**
+    - Gửi và nhận JSON. Body của POST cần header `Content-Type: application/json`.
+    - Ngày dạng `YYYY-MM-DD`. Giờ bay là giờ địa phương của sân bay, kèm múi giờ (`2027-01-12T06:45:00+07:00`).
+      Thời điểm hệ thống (`createdAt`, `cancelledAt`) là UTC.
+    - Không có thanh toán: đặt vé thành công là xác nhận và xuất vé ngay (`status: CONFIRMED`).
+    - Lỗi luôn có dạng `{"error": {"code", "message", "details?"}}`. HTTP 404 khi không tìm thấy
+      (mã kết thúc bằng `NOT_FOUND`), 400 cho các lỗi dữ liệu khác.
+
+    **Luồng đặt vé thường gặp**
+    1. `GET /api/airports` lấy mã sân bay.
+    2. `GET /api/flights` tìm chuyến (khứ hồi: gọi thêm một lần với điểm đi/đến đảo ngược và ngày về).
+    3. `GET /api/flights/{flightId}/seats` nếu khách muốn chọn ghế.
+    4. `POST /api/bookings` với `dryRun: true` để kiểm tra và lấy tổng tiền chính xác, rồi gọi lại không có `dryRun` để đặt.
+    5. `GET /api/bookings/{pnr}?name=` để tra cứu sau.
+security: []
+servers:
+  - url: /
+    description: Server hiện tại
+tags:
+  - name: Tham chiếu
+  - name: Chuyến bay
+  - name: Đặt vé
+
+paths:
+  /api/info:
+    get:
+      operationId: getInfo
+      tags: [Tham chiếu]
+      summary: Thông tin server
+      description: Cho biết server có bật chế độ admin hay không (trang web dùng để ẩn nút Admin).
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example: { admin: true }
+
+  /api/airports:
+    get:
+      operationId: listAirports
+      tags: [Tham chiếu]
+      summary: Danh sách sân bay
+      description: Tất cả sân bay có trong hệ thống (35 sân bay, nội địa và quốc tế).
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example:
+                count: 35
+                airports:
+                  - { code: HAN, name: Noi Bai International Airport, city: Hà Nội, country: Vietnam, utcOffset: 7, domesticHub: true, internationalGateway: true }
+                  - { code: SGN, name: Tan Son Nhat International Airport, city: TP. Hồ Chí Minh, country: Vietnam, utcOffset: 7, domesticHub: true, internationalGateway: true }
+
+  /api/fare-rules:
+    get:
+      operationId: getFareRules
+      tags: [Tham chiếu]
+      summary: Hạng vé, hãng bay, bảng giá hành lý thêm
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example:
+                currency: VND
+                fareFamilies:
+                  - fareCode: ECO
+                    name: Eco
+                    cabin: ECONOMY
+                    description: Cheapest. 7 kg carry-on only (no checked bag), seats are paid, not refundable (only taxes and airport fees are returned).
+                    carryOnKg: 7
+                    checkedBaggageKg: 0
+                    refundable: false
+                    refundFeePerPassengerPerSegment: 0
+                    changeable: true
+                    changeFee: 500000
+                    seatSelection: PAID
+                    seatFees: { standard: 90000, preferred: 150000, extraLegroom: 250000 }
+                    offeredBy: [VN, QH, VJ]
+                airlines:
+                  - { code: VN, name: Vietnam Airlines, lowCost: false, fares: [ECO, STANDARD, BUSINESS] }
+                  - { code: QH, name: Bamboo Airways, lowCost: false, fares: [ECO, STANDARD, BUSINESS] }
+                  - { code: VJ, name: Vietjet Air, lowCost: true, fares: [ECO, STANDARD, BUSINESS] }
+                extraBaggagePackages: { "10": 150000, "15": 200000, "20": 250000, "30": 350000, "40": 450000 }
+                notes:
+                  - Children (2-11) pay 75% of the adult base fare, infants (<2, on lap, no seat) 10%.
+                  - Booking, seat and baggage changes close 45 minutes before departure.
+
+  /api/flights:
+    get:
+      operationId: searchFlights
+      tags: [Chuyến bay]
+      summary: Tìm chuyến bay (một chiều)
+      description: |
+        Các chuyến bay thẳng **còn đặt được** của một chặng trong một ngày, sắp theo giờ cất cánh, kèm giá cả đoàn cho 3 hạng vé.
+        Khứ hồi: gọi hai lần (chiều về đảo `origin`/`destination`, `date` = ngày về). Chuyến về phải cất cánh sau khi chiều đi hạ cánh ít nhất 60 phút.
+
+        Không có chuyến thì `flights` rỗng và có `message`; nếu chặng có bay nhưng ngày này hết, có thêm `alternativeDates`.
+      parameters:
+        - { name: origin, in: query, required: true, schema: { type: string, example: HAN }, description: Mã sân bay đi (IATA 3 chữ) hoặc tên thành phố }
+        - { name: destination, in: query, required: true, schema: { type: string, example: SGN }, description: Mã sân bay đến }
+        - { name: date, in: query, required: true, schema: { type: string, format: date, example: "2027-01-12" }, description: Ngày bay (giờ địa phương). Từ hôm nay đến tối đa 365 ngày tới }
+        - { name: adults, in: query, schema: { type: integer, minimum: 1, maximum: 9, default: 1 }, description: Người lớn (12+) }
+        - { name: children, in: query, schema: { type: integer, minimum: 0, maximum: 8, default: 0 }, description: Trẻ em (2–11). Người lớn + trẻ em tối đa 9 }
+        - { name: infants, in: query, schema: { type: integer, minimum: 0, default: 0 }, description: "Em bé (dưới 2), không quá số người lớn" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              examples:
+                found:
+                  summary: Có chuyến
+                  value:
+                    origin: HAN
+                    destination: SGN
+                    date: "2027-01-12"
+                    count: 22
+                    flights:
+                      - flightId: VJ926-HAN-SGN-20270112
+                        flightNumber: VJ926
+                        airline: { code: VJ, name: Vietjet Air }
+                        aircraft: Airbus A321
+                        origin: { code: HAN, city: Hà Nội, airport: Noi Bai International Airport }
+                        destination: { code: SGN, city: TP. Hồ Chí Minh, airport: Tan Son Nhat International Airport }
+                        departureTime: "2027-01-12T06:10:00+07:00"
+                        arrivalTime: "2027-01-12T08:05:00+07:00"
+                        durationMinutes: 115
+                        stops: 0
+                        international: false
+                        status: SCHEDULED
+                        lowestPricePerAdult: 1681000
+                        fares:
+                          - fareCode: ECO
+                            fareName: Eco
+                            cabin: ECONOMY
+                            available: true
+                            seatsLeft: 77
+                            pricePerAdult: 1681000
+                            priceBreakdown: { adult: { baseFare: 1437000, vat: 144000, airportFee: 100000, total: 1681000 } }
+                            totalPrice: 1681000
+                            carryOnKg: 7
+                            checkedBaggageKg: 0
+                            refundable: false
+                            refundFee: 0
+                            changeFee: 500000
+                            seatSelection: PAID
+                noRoute:
+                  summary: Không có đường bay thẳng
+                  value:
+                    origin: HPH
+                    destination: CXR
+                    date: "2027-01-12"
+                    count: 0
+                    flights: []
+                    message: "No direct flights between HPH and CXR. Domestic routes go through HAN, SGN or DAD; ... Search each leg separately (e.g. HPH→SGN, then SGN→CXR)."
+                noFlightsThatDay:
+                  summary: Chặng có bay nhưng ngày này hết chuyến
+                  value:
+                    origin: HAN
+                    destination: SGN
+                    date: "2026-12-18"
+                    count: 0
+                    flights: []
+                    message: No bookable flights matching the criteria on this date.
+                    alternativeDates: ["2026-12-19", "2026-12-20", "2026-12-21"]
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /api/flights/{flightId}:
+    get:
+      operationId: getFlight
+      tags: [Chuyến bay]
+      summary: Chi tiết một chuyến
+      description: Như một dòng kết quả tìm kiếm, thêm số ghế từng khoang, `bookable` và giá các gói hành lý thêm của chuyến này.
+      parameters:
+        - $ref: "#/components/parameters/flightId"
+        - { name: adults, in: query, schema: { type: integer, default: 1 }, description: Số khách để tính `totalPrice` }
+        - { name: children, in: query, schema: { type: integer, default: 0 } }
+        - { name: infants, in: query, schema: { type: integer, default: 0 } }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example:
+                currency: VND
+                flightId: VN726-HAN-SGN-20270112
+                flightNumber: VN726
+                airline: { code: VN, name: Vietnam Airlines }
+                aircraft: Airbus A321
+                origin: { code: HAN, city: Hà Nội, airport: Noi Bai International Airport }
+                destination: { code: SGN, city: TP. Hồ Chí Minh, airport: Tan Son Nhat International Airport }
+                departureTime: "2027-01-12T06:45:00+07:00"
+                arrivalTime: "2027-01-12T08:40:00+07:00"
+                durationMinutes: 115
+                stops: 0
+                international: false
+                status: SCHEDULED
+                distanceKm: 1160
+                bookable: true
+                cabins:
+                  - { cabin: BUSINESS, capacity: 8, seatsAvailable: 5 }
+                  - { cabin: ECONOMY, capacity: 168, seatsAvailable: 86 }
+                fares:
+                  - fareCode: ECO
+                    fareName: Eco
+                    cabin: ECONOMY
+                    available: true
+                    seatsLeft: 86
+                    pricePerAdult: 2146000
+                    priceBreakdown: { adult: { baseFare: 1860000, vat: 186000, airportFee: 100000, total: 2146000 } }
+                    totalPrice: 2146000
+                    carryOnKg: 7
+                    checkedBaggageKg: 0
+                    refundable: false
+                    refundFee: 0
+                    changeFee: 500000
+                    seatSelection: PAID
+                extraBaggagePackages:
+                  note: Optional extra checked baggage on top of the fare allowance, VND per passenger for this flight.
+                  prices: { 10kg: 150000, 15kg: 200000, 20kg: 250000, 30kg: 350000, 40kg: 450000 }
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/flights/{flightId}/seats:
+    get:
+      operationId: getSeatMap
+      tags: [Chuyến bay]
+      summary: Sơ đồ ghế
+      description: |
+        Từng khoang, từng hàng: chữ cái ghế còn trống (`available`) và đã có người (`occupied`).
+        Số ghế = số hàng + chữ cái, ví dụ `12A`. Phí ghế phụ thuộc hạng vé (`seatFeesByFare`) và loại hàng (`category`).
+        Hạng Business chỉ ngồi khoang BUSINESS, Eco/Standard ngồi khoang ECONOMY. Trẻ em không ngồi hàng rộng chân (`EXTRA_LEGROOM`).
+      parameters:
+        - $ref: "#/components/parameters/flightId"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              example:
+                flightId: VN726-HAN-SGN-20270112
+                flightNumber: VN726
+                aircraft: Airbus A321
+                currency: VND
+                legend: Each row lists its free and taken seat letters. Seat fees depend on the fare (see seatFeesByFare).
+                cabins:
+                  - cabin: ECONOMY
+                    layout: ABC | DEF
+                    windowLetters: [A, F]
+                    aisleLetters: [C, D]
+                    extraLegroomRows: [3, 10, 11]
+                    preferredRows: [4, 5, 6, 7, 8]
+                    seatsAvailable: 86
+                    seatFeesByFare:
+                      ECO: { STANDARD: 90000, PREFERRED: 150000, EXTRA_LEGROOM: 250000 }
+                      STANDARD: { STANDARD: 0, PREFERRED: 100000, EXTRA_LEGROOM: 200000 }
+                    rows:
+                      - { row: 3, category: EXTRA_LEGROOM, available: [B, D], occupied: [A, C, E, F] }
+                      - { row: 4, category: PREFERRED, available: [C, D, E], occupied: [A, B, F] }
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/bookings:
+    post:
+      operationId: createBooking
+      tags: [Đặt vé]
+      summary: Đặt vé (hoặc kiểm tra giá với dryRun)
+      description: |
+        Đặt một hoặc nhiều chặng trong **một mã đặt chỗ** (khứ hồi = 2 chặng, theo thứ tự bay). Ghế và hành lý thêm gửi luôn trong yêu cầu;
+        mọi thứ được kiểm tra trước, sai một chỗ là không đặt gì.
+
+        - `dryRun: true`: kiểm tra toàn bộ và trả về giá chính xác, **chưa đặt, chưa xuất vé** (không có `pnr`).
+        - Thành công: `status: CONFIRMED`, mỗi hành khách có `ticketNumber`.
+        - Họ tên có dấu được tự bỏ dấu và viết hoa (`Nguyễn` → `NGUYEN`).
+        - Mỗi hành khách (kể cả trẻ em, em bé) phải có giấy tờ: CCCD (`NATIONAL_ID`, chỉ chặng nội địa) hoặc hộ chiếu (`PASSPORT`, bắt buộc với chặng quốc tế).
+        - Danh xưng: người lớn `MR`/`MRS`/`MS`; trẻ em, em bé `MSTR`/`MISS`. Loại khách tính theo tuổi vào ngày bay đầu tiên.
+        - Mỗi em bé cần một người lớn đi kèm, không có ghế riêng.
+        - Đặt chỗ đóng 45 phút trước giờ cất cánh.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            examples:
+              oneWay:
+                summary: Một chiều, 1 người lớn, chọn ghế + 10 kg hành lý
+                value:
+                  segments: [{ flightId: VN726-HAN-SGN-20270112, fareCode: STANDARD }]
+                  passengers:
+                    - type: ADT
+                      title: MR
+                      name: Nguyễn Văn An
+                      dateOfBirth: "1990-05-20"
+                      document: { type: NATIONAL_ID, number: "001090000123" }
+                      extraBaggageKg: 10
+                      seats: [13E]
+                  contact: { name: Nguyễn Văn An, phone: "0901234567" }
+              roundTrip:
+                summary: Khứ hồi, chỉ chọn ghế chiều về
+                value:
+                  segments:
+                    - { flightId: VN732-HAN-SGN-20270112, fareCode: STANDARD }
+                    - { flightId: VN278-SGN-HAN-20270115, fareCode: ECO }
+                  passengers:
+                    - type: ADT
+                      title: MS
+                      name: Trần Thị Bình
+                      dateOfBirth: "1995-03-02"
+                      document: { type: NATIONAL_ID, number: "001195000456" }
+                      seats: ["", 13A]
+                  contact: { phone: "0901234567", email: binh@example.com }
+              dryRun:
+                summary: Chỉ kiểm tra và báo giá
+                value:
+                  segments: [{ flightId: VN726-HAN-SGN-20270112, fareCode: ECO }]
+                  passengers:
+                    - { type: ADT, title: MR, name: Le An, dateOfBirth: "1990-01-01", document: { type: NATIONAL_ID, number: "001090000123" } }
+                  contact: { phone: "0901234567" }
+                  dryRun: true
+      responses:
+        "200":
+          description: Đã đặt (hoặc kết quả kiểm tra nếu `dryRun`)
+          content:
+            application/json:
+              examples:
+                booking:
+                  summary: Đã đặt
+                  $ref: "#/components/examples/Booking"
+                dryRun:
+                  summary: "dryRun: true (chưa đặt, không có pnr, ticketNumber null)"
+                  value:
+                    dryRun: true
+                    valid: true
+                    channel: WEB
+                    contact: { phone: "0901234567" }
+                    passengers:
+                      - { id: P1, type: ADT, title: MR, name: LE AN, dateOfBirth: "1990-01-01", nationality: VN, document: { type: NATIONAL_ID, number: "001090000123" }, ticketNumber: null }
+                    segments:
+                      - { segmentId: S1, flightId: VN726-HAN-SGN-20270112, flightNumber: VN726, fareCode: ECO, fareName: Eco, cabin: ECONOMY, departureTime: "2027-01-12T06:45:00+07:00", arrivalTime: "2027-01-12T08:40:00+07:00", baggageAllowance: { carryOnKg: 7, checkedKg: 0 } }
+                    seats: []
+                    extraBaggage: []
+                    price: { currency: VND, baseFares: 1860000, taxesAndFees: 286000, seatFees: 0, baggageFees: 0, total: 2146000, refunded: 0 }
+                    nextActions: ["Read this summary and total to the customer. After an explicit yes, call create_booking again with the same input and dryRun false."]
+        "400":
+          description: |
+            Dữ liệu không hợp lệ hoặc không đặt được. Mã lỗi hay gặp:
+            `INVALID_REQUEST` (sai cấu trúc body), `DOCUMENT_REQUIRED`, `INVALID_DOCUMENT`, `INVALID_NAME`, `INVALID_TITLE`,
+            `INVALID_PASSENGERS` (sai loại khách theo tuổi, em bé nhiều hơn người lớn…), `INVALID_CONTACT`,
+            `INVALID_ITINERARY` (chặng sau cất cánh chưa đủ 60 phút sau chặng trước), `FARE_NOT_AVAILABLE`, `SOLD_OUT`,
+            `FLIGHT_NOT_BOOKABLE`, `INVALID_SEAT`, `SEAT_TAKEN`, `WRONG_CABIN`, `SEAT_RESTRICTED`, `INFANT_NO_SEAT`,
+            `INVALID_BAGGAGE`, `PASSPORT_EXPIRES_TOO_SOON`.
+          content:
+            application/json:
+              examples:
+                missingDocument:
+                  value: { error: { code: INVALID_REQUEST, message: "passengers.0.document: Invalid input: expected object, received undefined" } }
+                seatTaken:
+                  value: { error: { code: SEAT_TAKEN, message: "Seat 14A on VN278 is not available. Call get_seat_map for free seats." } }
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/bookings/{pnr}:
+    get:
+      operationId: getBooking
+      tags: [Đặt vé]
+      summary: Tra cứu vé
+      description: Tìm theo mã đặt chỗ và họ tên đầy đủ của **một** hành khách trong vé (không phân biệt hoa thường, có dấu hay không; chỉ nhập họ thì không tìm thấy).
+      parameters:
+        - { name: pnr, in: path, required: true, schema: { type: string, pattern: "^[A-Z0-9]{6}$", example: AE22DF }, description: Mã đặt chỗ 6 ký tự }
+        - { name: name, in: query, required: true, schema: { type: string, example: Nguyen Van An }, description: Họ tên đầy đủ của một hành khách }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              examples:
+                booking: { $ref: "#/components/examples/Booking" }
+        "404":
+          description: Không có vé với mã và họ này
+          content:
+            application/json:
+              example: { error: { code: BOOKING_NOT_FOUND, message: No booking ZZZZZZ with a passenger named Nguyen. Check the PNR and last name. } }
+
+components:
+  parameters:
+    flightId:
+      name: flightId
+      in: path
+      required: true
+      description: "Mã chuyến lấy từ kết quả tìm kiếm: `<số hiệu>-<đi>-<đến>-<YYYYMMDD>`"
+      schema: { type: string, example: VN726-HAN-SGN-20270112 }
+
+  responses:
+    BadRequest:
+      description: Tham số không hợp lệ
+      content:
+        application/json:
+          example: { error: { code: UNKNOWN_AIRPORT, message: "destination: cannot resolve \"XXX\" to one airport. Use a 3-letter IATA code (list_airports)." } }
+    NotFound:
+      description: Không tìm thấy
+      content:
+        application/json:
+          example: { error: { code: FLIGHT_NOT_FOUND, message: "No flight with id \"VN999-HAN-SGN-20270112\". Ids look like VN214-HAN-SGN-20270112 and come from search_flights." } }
+
+  examples:
+    Booking:
+      value:
+        pnr: AE22DF
+        status: CONFIRMED
+        channel: WEB
+        createdAt: "2026-12-18T07:15:56.420Z"
+        contact: { name: Nguyễn Văn An, phone: "0901234567" }
+        passengers:
+          - id: P1
+            type: ADT
+            title: MR
+            name: NGUYEN VAN AN
+            dateOfBirth: "1990-05-20"
+            nationality: VN
+            document: { type: NATIONAL_ID, number: "001090000123" }
+            ticketNumber: "7382400000001"
+        segments:
+          - segmentId: S1
+            flightId: VN726-HAN-SGN-20270112
+            flightNumber: VN726
+            airline: { code: VN, name: Vietnam Airlines }
+            aircraft: Airbus A321
+            origin: { code: HAN, city: Hà Nội, airport: Noi Bai International Airport }
+            destination: { code: SGN, city: TP. Hồ Chí Minh, airport: Tan Son Nhat International Airport }
+            departureTime: "2027-01-12T06:45:00+07:00"
+            arrivalTime: "2027-01-12T08:40:00+07:00"
+            durationMinutes: 115
+            stops: 0
+            international: false
+            status: SCHEDULED
+            fareCode: STANDARD
+            fareName: Standard
+            cabin: ECONOMY
+            baggageAllowance: { carryOnKg: 10, checkedKg: 20 }
+        seats: [{ passengerId: P1, segmentId: S1, seatNumber: 13E, fee: 0 }]
+        extraBaggage: [{ passengerId: P1, segmentId: S1, extraKg: 10, fee: 150000 }]
+        price:
+          currency: VND
+          baseFares: 2418000
+          taxesAndFees: 342000
+          seatFees: 0
+          baggageFees: 150000
+          total: 2910000
+          refunded: 0
+          lines:
+            - { segmentId: S1, passengerId: P1, passengerType: ADT, baseFare: 2418000, vat: 242000, airportFee: 100000, total: 2760000 }
+        nextActions:
+          - Tell the customer the PNR, the ticket numbers and the total price.
+          - get_booking (PNR + last name) to check it later
+          - cancel_booking only if the customer asks and confirms (refund follows the fare rules)
+

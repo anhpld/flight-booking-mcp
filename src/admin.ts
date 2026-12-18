@@ -1,11 +1,9 @@
-// Admin web UI (static files in public/admin) and the JSON API it calls.
+// Admin JSON API (/admin/api), behind optional Basic auth. The page itself is public/ (admin tabs).
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
 import { timingSafeEqual } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import type { BookingService, BookingStatus } from "./service.js";
 import { BookingError } from "./util.js";
-
-const PUBLIC_DIR = fileURLToPath(new URL("../public/admin", import.meta.url));
+import { handle, notFound, num, str } from "./web.js";
 
 function safeEqual(a: string, b: string): boolean {
   const x = Buffer.from(a);
@@ -25,37 +23,12 @@ function basicAuth(password: string | undefined) {
   };
 }
 
-const str = (v: unknown) => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
-const num = (v: unknown) => (v === undefined || v === null || v === "" ? undefined : Number(v));
-
 export function adminRouter(service: BookingService, options: { password?: string }): Router {
   const router = express.Router();
+  // The UI lives at "/": send old links to its admin tabs.
+  router.get(["/", "/index.html"], (_req: Request, res: Response) => res.redirect("/#/admin/flights"));
   router.use(basicAuth(options.password));
-  router.use((req: Request, res: Response, next: NextFunction) => {
-    // Relative asset and API URLs need the trailing slash.
-    if (req.originalUrl === req.baseUrl) return res.redirect(301, `${req.baseUrl}/`);
-    next();
-  });
-  router.use(express.static(PUBLIC_DIR, { index: "index.html" }));
-
   const api = express.Router();
-  const handle =
-    (fn: (req: Request) => unknown) =>
-    (req: Request, res: Response): void => {
-      try {
-        res.json(fn(req));
-      } catch (error) {
-        if (error instanceof BookingError) {
-          const status = error.code.endsWith("NOT_FOUND") ? 404 : error.code === "PAYMENT_FAILED" ? 402 : 400;
-          res.status(status).json({ error: { code: error.code, message: error.message, details: error.details } });
-        } else {
-          console.error("admin API error", error);
-          res.status(500).json({ error: { code: "INTERNAL_ERROR", message: String(error) } });
-        }
-      }
-    };
-
-  api.get("/stats", handle(() => service.adminStats()));
   api.get("/airports", handle(() => service.listAirports()));
   api.get("/fare-rules", handle(() => service.getFareRules()));
   api.get(
@@ -72,30 +45,37 @@ export function adminRouter(service: BookingService, options: { password?: strin
   );
   api.get("/bookings/:pnr", handle((req) => service.adminGetBooking(String(req.params.pnr))));
   api.post("/bookings/:pnr/cancel", handle((req) => service.adminCancelBooking(String(req.params.pnr), str(req.body?.reason))));
-  api.post(
-    "/bookings/:pnr/pay",
-    handle((req) => service.adminPayBooking(String(req.params.pnr), req.body?.method === "EWALLET" ? "EWALLET" : "BANK_TRANSFER")),
-  );
-  api.get("/flights/booked", handle(() => service.adminBookedFlights()));
   api.get(
     "/flights",
     handle((req) => service.adminListFlights(String(req.query.origin ?? ""), String(req.query.destination ?? ""), String(req.query.date ?? ""))),
   );
-  api.get("/flights/:flightId/seats", handle((req) => service.getSeatMap(String(req.params.flightId))));
   api.post(
-    "/flights/:flightId",
+    "/flights",
     handle((req) => {
       const b = req.body ?? {};
-      return service.adminUpdateFlight(String(req.params.flightId), {
-        clear: b.clear === true,
-        status: str(b.status) as "SCHEDULED" | "DELAYED" | "CANCELLED" | undefined,
-        delayMinutes: num(b.delayMinutes),
-        gate: typeof b.gate === "string" ? b.gate.trim() : undefined,
-        priceMultiplier: num(b.priceMultiplier),
+      return service.adminCreateFlight({
+        airline: String(b.airline ?? ""),
+        flightNumber: String(b.flightNumber ?? ""),
+        origin: String(b.origin ?? ""),
+        destination: String(b.destination ?? ""),
+        date: String(b.date ?? ""),
+        departureTime: String(b.departureTime ?? ""),
+        durationMinutes: num(b.durationMinutes),
+        aircraft: str(b.aircraft),
+        basePrice: num(b.basePrice),
       });
     }),
   );
-  api.post("/clock", handle((req) => service.adminTimeTravel(num(req.body?.advanceMinutes), req.body?.reset === true)));
+  api.patch(
+    "/flights/:flightId",
+    handle((req) => service.adminUpdateFlight(String(req.params.flightId), { departureTime: str(req.body?.departureTime), durationMinutes: num(req.body?.durationMinutes) })),
+  );
+  api.get("/flights/:flightId/seats", handle((req) => service.adminSeatMap(String(req.params.flightId))));
+  api.post(
+    "/flights/:flightId/seats/:seat",
+    handle((req) => service.adminSetSeatBlocked(String(req.params.flightId), String(req.params.seat), req.body?.blocked === true)),
+  );
+  api.delete("/flights/:flightId", handle((req) => service.adminDeleteFlight(String(req.params.flightId))));
   api.post(
     "/reset",
     handle((req) => {
@@ -103,9 +83,7 @@ export function adminRouter(service: BookingService, options: { password?: strin
       return service.adminReset();
     }),
   );
-  api.use((_req: Request, res: Response) => {
-    res.status(404).json({ error: { code: "NOT_FOUND", message: "Unknown admin API route." } });
-  });
+  api.use(notFound);
 
   router.use("/api", api);
   return router;

@@ -1,7 +1,8 @@
-import { randomBytes, randomInt } from "node:crypto";
+import { randomInt } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
+  AIRCRAFT,
   AIRLINE_BY_CODE,
   AIRPORTS,
   AIRPORT_BY_CODE,
@@ -10,13 +11,26 @@ import {
   HUBS,
   INTL_GATEWAYS,
   SEAT_FEES,
-  TEST_CARDS,
   type Airport,
   type AircraftType,
   type Cabin,
   type FareCode,
 } from "./data.js";
-import { aircraftOf, findByFlightNumber, findFlight, flightsOn, nextDate, peakFactor, routeExists, routeSchedule, type Flight } from "./flights.js";
+import {
+  aircraftOf,
+  buildCustomFlight,
+  defaultDurationMinutes,
+  findByFlightNumber,
+  findFlight,
+  flightsOn,
+  makeFlightId,
+  nextDate,
+  peakFactor,
+  routeExists,
+  routeSchedule,
+  type CustomFlightDef,
+  type Flight,
+} from "./flights.js";
 import {
   BookingError,
   DAY,
@@ -26,7 +40,6 @@ import {
   formatLocalTime,
   hash32,
   localDate,
-  luhnValid,
   normalizeText,
   parseDate,
   roundMoney,
@@ -36,9 +49,11 @@ import {
 } from "./util.js";
 
 export type PassengerType = "ADT" | "CHD" | "INF";
-export type BookingStatus = "HELD" | "TICKETED" | "CANCELLED" | "EXPIRED";
-export type FlightStatus = "SCHEDULED" | "DELAYED" | "BOARDING" | "DEPARTED" | "ARRIVED" | "CANCELLED";
-export type PaymentMethod = "CARD" | "BANK_TRANSFER" | "EWALLET";
+export type Title = "MR" | "MRS" | "MS" | "MSTR" | "MISS";
+export type BookingStatus = "CONFIRMED" | "CANCELLED";
+/** Where a booking was made: the MCP agent or the customer web page. */
+export type BookingChannel = "MCP" | "WEB";
+export type FlightStatus = "SCHEDULED" | "BOARDING" | "DEPARTED" | "ARRIVED";
 export type SortBy = "departure" | "price" | "duration";
 
 export interface DocumentInput {
@@ -50,19 +65,25 @@ export interface DocumentInput {
 
 export interface PassengerInput {
   type: PassengerType;
-  title?: "MR" | "MRS" | "MS" | "MSTR" | "MISS";
-  firstName: string;
-  lastName: string;
+  title: Title;
+  /** Full name as on the ID, family name first, e.g. "Nguyễn Văn An". */
+  name: string;
   dateOfBirth: string;
   nationality?: string;
-  document?: DocumentInput;
+  document: DocumentInput;
+  /** Extra checked baggage bought on every segment, kg (one of BAGGAGE_PACKAGES). */
+  extraBaggageKg?: number;
+  /** Seat per segment, in segment order; "" or missing = no seat chosen. */
+  seats?: string[];
 }
 
 export interface CreateBookingInput {
   segments: { flightId: string; fareCode: FareCode }[];
   passengers: PassengerInput[];
-  contact: { name?: string; email: string; phone: string };
+  contact: { name?: string; email?: string; phone: string };
   idempotencyKey?: string;
+  /** Validate everything and price it, but book nothing. */
+  dryRun?: boolean;
 }
 
 export interface SearchInput {
@@ -79,22 +100,23 @@ export interface SearchInput {
   sortBy?: SortBy;
 }
 
-export interface PaymentInput {
-  method: PaymentMethod;
-  amount?: number;
-  card?: { number: string; holderName: string; expiry: string; cvv: string };
+export interface CustomFlightInput {
+  airline: string;
+  flightNumber: string;
+  origin: string;
+  destination: string;
+  date: string;
+  /** Local departure time, HH:MM. */
+  departureTime: string;
+  /** Default: computed from the distance. */
+  durationMinutes?: number;
+  /** A321, A20N or B789. Default: B789 for long full-service routes, else A321. */
+  aircraft?: string;
+  /** Base fare of the cheapest fare per adult, VND before tax. Default: the pricing formula. */
+  basePrice?: number;
 }
 
-export interface FlightOverride {
-  /** Admin input only: drop every override of the flight first. */
-  clear?: boolean;
-  status?: "SCHEDULED" | "DELAYED" | "CANCELLED";
-  delayMinutes?: number;
-  gate?: string;
-  priceMultiplier?: number;
-}
-
-interface Passenger extends Omit<PassengerInput, "document"> {
+interface Passenger extends Omit<PassengerInput, "document" | "extraBaggageKg" | "seats"> {
   id: string;
   nationality: string;
   document?: DocumentInput;
@@ -110,39 +132,39 @@ interface FareLine {
   total: number;
 }
 
-interface PaymentRecord {
-  transactionId: string;
-  method: PaymentMethod;
-  amount: number;
-  status: "SUCCEEDED" | "FAILED";
-  createdAt: number;
-  cardBrand?: string;
-  cardLast4?: string;
-  failureCode?: string;
-  failureMessage?: string;
+interface SeatLine {
+  passengerId: string;
+  segmentId: string;
+  seatNumber: string;
+  fee: number;
+}
+
+interface BaggageLine {
+  passengerId: string;
+  segmentId: string;
+  extraKg: number;
+  fee: number;
 }
 
 interface Booking {
   pnr: string;
   status: BookingStatus;
+  channel: BookingChannel;
   createdAt: number;
   updatedAt: number;
-  holdExpiresAt: number;
-  ticketedAt?: number;
   cancelledAt?: number;
   cancelReason?: string;
-  contact: { name?: string; email: string; phone: string };
+  contact: { name?: string; email?: string; phone: string };
   passengers: Passenger[];
   segments: { segmentId: string; flightId: string; fareCode: FareCode; cabin: Cabin }[];
   fares: FareLine[];
-  seats: { passengerId: string; segmentId: string; seatNumber: string; fee: number }[];
-  baggage: { passengerId: string; segmentId: string; extraKg: number; fee: number }[];
-  payments: PaymentRecord[];
+  seats: SeatLine[];
+  baggage: BaggageLine[];
   tickets: { passengerId: string; ticketNumber: string }[];
   refund?: { amount: number; createdAt: number; lines: RefundLine[] };
 }
 
-export type RefundRule = "FLIGHT_CANCELLED" | "DEPARTED" | "REFUNDABLE" | "NON_REFUNDABLE";
+export type RefundRule = "DEPARTED" | "REFUNDABLE" | "NON_REFUNDABLE";
 
 interface RefundLine {
   segmentId: string;
@@ -152,12 +174,21 @@ interface RefundLine {
   rule: string;
 }
 
+/** Admin changes to any flight (generated or admin-added), keyed by flightId. */
+interface FlightOverride {
+  /** Local departure time, HH:MM, on the flight's date. */
+  departureTime?: string;
+  durationMinutes?: number;
+  /** Seats the admin closed for sale. */
+  blockedSeats?: string[];
+}
+
 interface State {
   bookings: Booking[];
+  customFlights: CustomFlightDef[];
   flightOverrides: Record<string, FlightOverride>;
   idempotency: Record<string, string>;
   ticketSeq: number;
-  clockOffsetMs: number;
 }
 
 interface SeatInfo {
@@ -170,11 +201,9 @@ interface SeatInfo {
 }
 
 export interface ServiceOptions {
-  /** How long an unpaid booking holds its seats. Default 30 minutes. */
-  holdMinutes?: number;
-  /** Clock source (tests). Admin time travel is added on top. */
+  /** Clock source (tests). */
   now?: () => number;
-  /** JSON file to persist bookings and overrides; in-memory only when omitted. */
+  /** JSON file to persist bookings and admin-added flights; in-memory only when omitted. */
   dataFile?: string;
 }
 
@@ -182,30 +211,34 @@ const VN_OFFSET = 7;
 const CHECKIN_CLOSE_MINUTES = 45;
 const MAX_SEATED_PASSENGERS = 9;
 const PNR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-const NAME_RE = /^[A-Z][A-Z '\-]{0,39}$/;
+const NAME_RE = /^[A-Z][A-Z '\-]{0,59}$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ADULT_TITLES: Title[] = ["MR", "MRS", "MS"];
+const CHILD_TITLES: Title[] = ["MSTR", "MISS"];
 
-const emptyState = (): State => ({ bookings: [], flightOverrides: {}, idempotency: {}, ticketSeq: 0, clockOffsetMs: 0 });
+const emptyState = (): State => ({ bookings: [], customFlights: [], flightOverrides: {}, idempotency: {}, ticketSeq: 0 });
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const iso = (ms: number) => new Date(ms).toISOString();
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 
 export class BookingService {
   private state: State;
-  private readonly holdMinutes: number;
   private readonly clock: () => number;
   private readonly dataFile?: string;
   private readonly seatCache = new Map<string, SeatInfo[]>();
   private readonly baselineCache = new Map<string, Set<string>>();
 
   constructor(options: ServiceOptions = {}) {
-    this.holdMinutes = options.holdMinutes ?? 30;
     this.clock = options.now ?? Date.now;
     this.dataFile = options.dataFile;
     this.state = this.load();
+    this.state.bookings = this.state.bookings.filter((b) => b.segments.every((s) => this.findFlight(s.flightId)));
+    // Create the data file at startup so it is visible before the first booking.
+    if (this.dataFile && !existsSync(this.dataFile)) this.save();
   }
 
   now(): number {
-    return this.clock() + this.state.clockOffsetMs;
+    return this.clock();
   }
 
   // ---------------------------------------------------------------- reference
@@ -250,14 +283,15 @@ export class BookingService {
         offeredBy: [...AIRLINE_BY_CODE.values()].filter((a) => a.fares.includes(f.code)).map((a) => a.code),
       })),
       airlines: [...AIRLINE_BY_CODE.values()].map((a) => ({ code: a.code, name: a.name, lowCost: a.lowCost, fares: a.fares })),
+      extraBaggagePackages: BAGGAGE_PACKAGES,
       notes: [
         "Children (2-11) pay 75% of the adult base fare, infants (<2, on lap, no seat) 10%.",
         "Taxes: 10% VAT on the base fare + airport fee per segment (domestic 100,000; international 450,000; infants 0 / 150,000).",
         "Seat fees x1.5 and extra baggage x2 on international flights.",
-        `Extra baggage packages (kg: VND, domestic): ${Object.entries(BAGGAGE_PACKAGES).map(([kg, p]) => `${kg}: ${p}`).join(", ")}.`,
-        `Unpaid bookings are held for ${this.holdMinutes} minutes, then expire.`,
-        `Booking and seat changes close ${CHECKIN_CLOSE_MINUTES} minutes before departure.`,
-        "Non-refundable fares return taxes and airport fees only. Flights cancelled by the airline are refunded in full.",
+        `Extra baggage packages (kg: VND per passenger per segment, domestic): ${Object.entries(BAGGAGE_PACKAGES).map(([kg, p]) => `${kg}: ${p}`).join(", ")}.`,
+        "No payment is taken here: a booking is confirmed and ticketed as soon as it is created; the customer owes the total shown.",
+        `Booking, seat and baggage changes close ${CHECKIN_CLOSE_MINUTES} minutes before departure.`,
+        "Non-refundable fares return taxes and airport fees only. Seat and baggage fees are not refunded.",
       ],
     };
   }
@@ -296,23 +330,22 @@ export class BookingService {
     const flight = this.requireFlight(flightId);
     const pax = { adults: passengers?.adults ?? 1, children: passengers?.children ?? 0, infants: passengers?.infants ?? 0 };
     this.validatePaxCounts(pax.adults, pax.children, pax.infants);
-    const layout = aircraftOf(flight);
     return {
       currency: "VND",
       ...this.flightSummary(flight),
       distanceKm: flight.distanceKm,
       bookable: this.isBookable(flight),
-      cabins: layout.cabins.map((c) => ({
-        cabin: c.cabin,
-        capacity: this.capacity(flight, c.cabin),
-        seatsAvailable: this.availableSeats(flight, c.cabin),
-      })),
+      cabins: this.cabinsOf(flight),
       fares: this.fareOptions(flight, pax),
+      extraBaggagePackages: {
+        note: "Optional extra checked baggage on top of the fare allowance, VND per passenger for this flight.",
+        prices: Object.fromEntries(Object.entries(BAGGAGE_PACKAGES).map(([kg, p]) => [`${kg}kg`, p * (flight.international ? 2 : 1)])),
+      },
     };
   }
 
   getFlightStatus(flightNumber: string, date: string) {
-    const flights = findByFlightNumber(flightNumber, date);
+    const flights = this.flightsByNumber(flightNumber, date);
     if (flights.length === 0) {
       throw new BookingError("FLIGHT_NOT_FOUND", `Flight ${flightNumber} does not operate on ${date} (local departure date).`);
     }
@@ -371,16 +404,16 @@ export class BookingService {
 
   // ----------------------------------------------------------------- bookings
 
-  createBooking(input: CreateBookingInput) {
-    this.sweepExpired();
-    if (input.idempotencyKey) {
+  createBooking(input: CreateBookingInput, channel: BookingChannel = "MCP") {
+    if (input.idempotencyKey && !input.dryRun) {
       const pnr = this.state.idempotency[input.idempotencyKey];
       const existing = pnr && this.state.bookings.find((b) => b.pnr === pnr);
       if (existing) return { ...this.bookingView(existing), idempotentReplay: true };
     }
-    if (input.segments.length < 1 || input.segments.length > 4) {
+    if (!Array.isArray(input.segments) || input.segments.length < 1 || input.segments.length > 4) {
       throw new BookingError("INVALID_ITINERARY", "A booking needs 1 to 4 segments.");
     }
+    if (!Array.isArray(input.passengers)) throw new BookingError("INVALID_PASSENGERS", "passengers must be a list.");
     const flights = input.segments.map((s) => this.requireFlight(s.flightId));
     if (new Set(flights.map((f) => f.flightId)).size !== flights.length) {
       throw new BookingError("INVALID_ITINERARY", "The same flight appears twice.");
@@ -395,11 +428,11 @@ export class BookingService {
     }
     flights.forEach((f, i) => {
       if (!this.isBookable(f)) {
-        throw new BookingError("FLIGHT_NOT_BOOKABLE", `Flight ${f.flightId} can no longer be booked (status ${this.statusOf(f).status}, booking closes ${CHECKIN_CLOSE_MINUTES} min before departure).`);
+        throw new BookingError("FLIGHT_NOT_BOOKABLE", `Flight ${f.flightId} can no longer be booked (booking closes ${CHECKIN_CLOSE_MINUTES} min before departure).`);
       }
       const fareCode = input.segments[i].fareCode;
       if (!f.airline.fares.includes(fareCode) || this.capacity(f, FARE_FAMILIES[fareCode].cabin) === 0) {
-        throw new BookingError("FARE_NOT_AVAILABLE", `${f.airline.name} does not sell ${fareCode} on ${f.flightId}. Offered: ${f.airline.fares.join(", ")}.`);
+        throw new BookingError("FARE_NOT_AVAILABLE", `${f.airline.name} does not sell ${fareCode} on ${f.flightId}. Offered: ${this.fareOptions(f, { adults: 1, children: 0, infants: 0 }).map((o) => o.fareCode).join(", ")}.`);
       }
     });
 
@@ -424,70 +457,67 @@ export class BookingService {
       fareCode: input.segments[i].fareCode,
       cabin: FARE_FAMILIES[input.segments[i].fareCode].cabin,
     }));
-    const fares: FareLine[] = segments.flatMap((s, i) =>
-      passengers.map((p) => ({ segmentId: s.segmentId, passengerId: p.id, passengerType: p.type, ...this.quote(flights[i], s.fareCode, p.type) })),
-    );
     const booking: Booking = {
       pnr: this.newPnr(),
-      status: "HELD",
+      status: "CONFIRMED",
+      channel,
       createdAt: now,
       updatedAt: now,
-      holdExpiresAt: Math.min(now + this.holdMinutes * MINUTE, flights[0].departureUtc - CHECKIN_CLOSE_MINUTES * MINUTE),
       contact,
       passengers,
       segments,
-      fares,
+      fares: segments.flatMap((s, i) =>
+        passengers.map((p) => ({ segmentId: s.segmentId, passengerId: p.id, passengerType: p.type, ...this.quote(flights[i], s.fareCode, p.type) })),
+      ),
       seats: [],
       baggage: [],
-      payments: [],
       tickets: [],
     };
+
+    // Seats and extra baggage asked for at booking time: validated before anything is stored.
+    const seatRequests = input.passengers.flatMap((p, i) => {
+      const seats = p.seats ?? [];
+      if (seats.length > segments.length) {
+        throw new BookingError("INVALID_SEAT", `P${i + 1}: seats has ${seats.length} entries but the booking has ${segments.length} segment(s).`);
+      }
+      return seats.flatMap((seatNumber, j) => (seatNumber?.trim() ? [{ passengerId: `P${i + 1}`, segmentId: `S${j + 1}`, seatNumber }] : []));
+    });
+    const baggageRequests = input.passengers.flatMap((p, i) =>
+      p.extraBaggageKg ? segments.map((s) => ({ passengerId: `P${i + 1}`, segmentId: s.segmentId, extraKg: p.extraBaggageKg! })) : [],
+    );
+    booking.seats = seatRequests.length ? this.planSeats(booking, seatRequests) : [];
+    booking.baggage = baggageRequests.length ? this.planBaggage(booking, baggageRequests).filter((b) => b.extraKg > 0) : [];
+    if (input.dryRun) {
+      // Everything passed: show the exact price without storing anything or issuing tickets.
+      const { pnr: _pnr, status: _status, createdAt: _c, nextActions: _n, ...preview } = this.bookingView(booking);
+      return {
+        dryRun: true,
+        valid: true,
+        ...preview,
+        nextActions: ["Read this summary and total to the customer. After an explicit yes, call create_booking again with the same input and dryRun false."],
+      };
+    }
+
+    const prefix = flights[0].airline.ticketPrefix;
+    booking.tickets = passengers.map((p) => ({
+      passengerId: p.id,
+      ticketNumber: `${prefix}${String(2_400_000_000 + ++this.state.ticketSeq).padStart(10, "0")}`,
+    }));
     this.state.bookings.push(booking);
     if (input.idempotencyKey) this.state.idempotency[input.idempotencyKey] = booking.pnr;
     this.save();
     return this.bookingView(booking);
   }
 
-  getBooking(pnr: string, lastName: string) {
-    this.sweepExpired();
-    return this.bookingView(this.requireBooking(pnr, lastName));
+  getBooking(pnr: string, name: string) {
+    return this.bookingView(this.requireBooking(pnr, name));
   }
 
-  selectSeats(pnr: string, lastName: string, requests: { passengerId: string; segmentId: string; seatNumber: string }[]) {
-    this.sweepExpired();
-    const booking = this.requireBooking(pnr, lastName);
+  selectSeats(pnr: string, name: string, requests: { passengerId: string; segmentId: string; seatNumber: string }[]) {
+    const booking = this.requireBooking(pnr, name);
     this.requireActive(booking);
     if (requests.length === 0) throw new BookingError("INVALID_REQUEST", "No seats given.");
-    const planned = new Map<string, string>(); // seat key -> passenger/segment
-    const changes = requests.map((r) => {
-      const passenger = this.requirePassenger(booking, r.passengerId);
-      const segment = this.requireSegment(booking, r.segmentId);
-      const flight = this.requireFlight(segment.flightId);
-      if (!this.isBookable(flight)) {
-        throw new BookingError("FLIGHT_NOT_BOOKABLE", `Seat selection for ${flight.flightId} is closed.`);
-      }
-      if (passenger.type === "INF") throw new BookingError("INFANT_NO_SEAT", `${passenger.id} is an infant and travels on an adult's lap.`);
-      const seatNumber = r.seatNumber.trim().toUpperCase();
-      const seat = this.seatsOf(aircraftOf(flight)).find((s) => s.seat === seatNumber);
-      if (!seat) throw new BookingError("INVALID_SEAT", `Seat ${seatNumber} does not exist on ${flight.flightNumber} (${aircraftOf(flight).name}).`);
-      if (seat.cabin !== segment.cabin) {
-        throw new BookingError("WRONG_CABIN", `Seat ${seatNumber} is in ${seat.cabin}, but the fare ${segment.fareCode} is ${segment.cabin}.`);
-      }
-      if (seat.category === "EXTRA_LEGROOM" && passenger.type === "CHD") {
-        throw new BookingError("SEAT_RESTRICTED", `Children cannot sit in exit/bulkhead row ${seat.row}.`);
-      }
-      const taken = this.occupiedSeats(flight, booking.pnr);
-      const ownOther = booking.seats.find(
-        (s) => s.segmentId === segment.segmentId && s.seatNumber === seatNumber && s.passengerId !== passenger.id,
-      );
-      const plannedKey = `${segment.segmentId}:${seatNumber}`;
-      if (taken.has(seatNumber) || (ownOther && !requests.some((x) => x.passengerId === ownOther.passengerId && x.segmentId === segment.segmentId)) || planned.has(plannedKey)) {
-        throw new BookingError("SEAT_TAKEN", `Seat ${seatNumber} on ${flight.flightNumber} is not available. Call get_seat_map for free seats.`);
-      }
-      planned.set(plannedKey, passenger.id);
-      return { passengerId: passenger.id, segmentId: segment.segmentId, seatNumber, fee: this.seatFee(flight, segment.fareCode, seat.category) };
-    });
-    for (const c of changes) {
+    for (const c of this.planSeats(booking, requests)) {
       booking.seats = booking.seats.filter((s) => !(s.passengerId === c.passengerId && s.segmentId === c.segmentId));
       booking.seats.push(c);
     }
@@ -496,33 +526,11 @@ export class BookingService {
     return this.bookingView(booking);
   }
 
-  addBaggage(pnr: string, lastName: string, items: { passengerId: string; segmentId: string; extraKg: number }[]) {
-    this.sweepExpired();
-    const booking = this.requireBooking(pnr, lastName);
+  addBaggage(pnr: string, name: string, items: { passengerId: string; segmentId: string; extraKg: number }[]) {
+    const booking = this.requireBooking(pnr, name);
     this.requireActive(booking);
     if (items.length === 0) throw new BookingError("INVALID_REQUEST", "No baggage items given.");
-    const changes = items.map((item) => {
-      const passenger = this.requirePassenger(booking, item.passengerId);
-      const segment = this.requireSegment(booking, item.segmentId);
-      const flight = this.requireFlight(segment.flightId);
-      if (!this.isBookable(flight)) throw new BookingError("FLIGHT_NOT_BOOKABLE", `Baggage purchase for ${flight.flightId} is closed.`);
-      const current = booking.baggage.find((b) => b.passengerId === passenger.id && b.segmentId === segment.segmentId);
-      if (item.extraKg === 0) {
-        if (booking.status !== "HELD" && current) {
-          throw new BookingError("BAGGAGE_ALREADY_PAID", "Paid extra baggage cannot be removed.");
-        }
-        return { passengerId: passenger.id, segmentId: segment.segmentId, extraKg: 0, fee: 0 };
-      }
-      const price = BAGGAGE_PACKAGES[item.extraKg];
-      if (price === undefined) {
-        throw new BookingError("INVALID_BAGGAGE", `extraKg must be one of ${Object.keys(BAGGAGE_PACKAGES).join(", ")} (or 0 to remove).`);
-      }
-      if (booking.status !== "HELD" && current && item.extraKg < current.extraKg) {
-        throw new BookingError("BAGGAGE_ALREADY_PAID", "Paid extra baggage can only be upgraded, not reduced.");
-      }
-      return { passengerId: passenger.id, segmentId: segment.segmentId, extraKg: item.extraKg, fee: price * (flight.international ? 2 : 1) };
-    });
-    for (const c of changes) {
+    for (const c of this.planBaggage(booking, items)) {
       booking.baggage = booking.baggage.filter((b) => !(b.passengerId === c.passengerId && b.segmentId === c.segmentId));
       if (c.extraKg > 0) booking.baggage.push(c);
     }
@@ -531,114 +539,37 @@ export class BookingService {
     return this.bookingView(booking);
   }
 
-  payBooking(pnr: string, lastName: string, payment: PaymentInput) {
-    this.sweepExpired();
-    const booking = this.requireBooking(pnr, lastName);
-    this.requireActive(booking);
-    const due = this.totals(booking).balanceDue;
-    if (due <= 0) throw new BookingError("NOTHING_TO_PAY", `Booking ${booking.pnr} is already fully paid.`);
-    if (booking.status === "HELD") {
-      for (const s of booking.segments) {
-        const f = this.requireFlight(s.flightId);
-        if (!this.isBookable(f)) throw new BookingError("FLIGHT_NOT_BOOKABLE", `Flight ${f.flightId} can no longer be ticketed. Cancel the booking.`);
-      }
-    }
-    if (payment.amount !== undefined && payment.amount !== due) {
-      throw new BookingError("AMOUNT_MISMATCH", `Amount ${payment.amount} does not match the balance due ${due} VND.`, { balanceDue: due });
-    }
-
-    const record: PaymentRecord = {
-      transactionId: `TXN${randomBytes(6).toString("hex").toUpperCase()}`,
-      method: payment.method,
-      amount: due,
-      status: "SUCCEEDED",
-      createdAt: this.now(),
-    };
-    if (payment.method === "CARD") {
-      const card = payment.card;
-      if (!card) throw new BookingError("INVALID_CARD", "card is required when method is CARD.");
-      const number = card.number.replace(/[\s-]/g, "");
-      if (!/^\d{13,19}$/.test(number) || !luhnValid(number)) throw new BookingError("INVALID_CARD", "Card number is invalid (fails the Luhn check).");
-      if (!/^\d{3,4}$/.test(card.cvv)) throw new BookingError("INVALID_CARD", "CVV must be 3 or 4 digits.");
-      const exp = /^(\d{2})\/(\d{2})$/.exec(card.expiry);
-      if (!exp || +exp[1] < 1 || +exp[1] > 12) throw new BookingError("INVALID_CARD", 'Card expiry must be "MM/YY".');
-      record.cardBrand = number.startsWith("4") ? "VISA" : number.startsWith("5") ? "MASTERCARD" : number.startsWith("35") ? "JCB" : "OTHER";
-      record.cardLast4 = number.slice(-4);
-      const expiresAt = Date.UTC(2000 + +exp[2], +exp[1], 1); // first day after the expiry month
-      const failure = expiresAt <= this.now() ? { code: "CARD_EXPIRED", message: "The card has expired." } : TEST_CARDS[number];
-      if (failure) {
-        record.status = "FAILED";
-        record.failureCode = failure.code;
-        record.failureMessage = failure.message;
-        booking.payments.push(record);
-        booking.updatedAt = this.now();
-        this.save();
-        throw new BookingError("PAYMENT_FAILED", `${failure.message} The booking is still ${booking.status}; you can retry with another card.`, {
-          reason: failure.code,
-          transactionId: record.transactionId,
-          holdExpiresAt: booking.status === "HELD" ? iso(booking.holdExpiresAt) : undefined,
-        });
-      }
-    }
-    booking.payments.push(record);
-    if (booking.status === "HELD") {
-      booking.status = "TICKETED";
-      booking.ticketedAt = this.now();
-      const prefix = AIRLINE_BY_CODE.get(this.requireFlight(booking.segments[0].flightId).airline.code)!.ticketPrefix;
-      booking.tickets = booking.passengers.map((p) => ({
-        passengerId: p.id,
-        ticketNumber: `${prefix}${String(2_400_000_000 + ++this.state.ticketSeq).padStart(10, "0")}`,
-      }));
-    }
-    booking.updatedAt = this.now();
-    this.save();
-    return { payment: this.paymentView(record), booking: this.bookingView(booking) };
-  }
-
-  cancelBooking(pnr: string, lastName: string, reason?: string) {
-    this.sweepExpired();
-    const booking = this.requireBooking(pnr, lastName);
+  cancelBooking(pnr: string, name: string, reason?: string) {
+    const booking = this.requireBooking(pnr, name);
     if (booking.status === "CANCELLED") throw new BookingError("ALREADY_CANCELLED", `Booking ${booking.pnr} is already cancelled.`);
-    if (booking.status === "EXPIRED") throw new BookingError("BOOKING_EXPIRED", `Booking ${booking.pnr} has expired; there is nothing to cancel.`);
     const now = this.now();
     const lines: RefundLine[] = [];
-    if (booking.status === "TICKETED") {
-      for (const segment of booking.segments) {
-        const flight = this.requireFlight(segment.flightId);
-        const fare = FARE_FAMILIES[segment.fareCode];
-        const cancelledByAirline = this.statusOf(flight).status === "CANCELLED";
-        for (const p of booking.passengers) {
-          const line = booking.fares.find((f) => f.segmentId === segment.segmentId && f.passengerId === p.id)!;
-          const extras = sum(
-            [...booking.seats, ...booking.baggage].filter((x) => x.segmentId === segment.segmentId && x.passengerId === p.id).map((x) => x.fee),
-          );
-          let amount: number;
-          let rule: string;
-          let ruleCode: RefundRule;
-          if (cancelledByAirline) {
-            amount = line.total + extras;
-            ruleCode = "FLIGHT_CANCELLED";
-            rule = "Flight cancelled by the airline: full refund including seats and baggage.";
-          } else if (now >= flight.departureUtc) {
-            amount = 0;
-            ruleCode = "DEPARTED";
-            rule = "Segment already departed: no refund.";
-          } else if (fare.refundable) {
-            const fee = p.type === "INF" ? 0 : fare.refundFee;
-            amount = Math.max(0, line.total - fee);
-            ruleCode = "REFUNDABLE";
-            rule = `${fare.name} is refundable minus a ${fee} VND fee; seat and baggage fees are not refunded.`;
-          } else {
-            amount = line.vat + line.airportFee;
-            ruleCode = "NON_REFUNDABLE";
-            rule = `${fare.name} is non-refundable: only taxes and airport fees are returned.`;
-          }
-          lines.push({ segmentId: segment.segmentId, passengerId: p.id, amount, ruleCode, rule });
+    for (const segment of booking.segments) {
+      const flight = this.requireFlight(segment.flightId);
+      const fare = FARE_FAMILIES[segment.fareCode];
+      for (const p of booking.passengers) {
+        const line = booking.fares.find((f) => f.segmentId === segment.segmentId && f.passengerId === p.id)!;
+        let amount: number;
+        let rule: string;
+        let ruleCode: RefundRule;
+        if (now >= flight.departureUtc) {
+          amount = 0;
+          ruleCode = "DEPARTED";
+          rule = "Segment already departed: no refund.";
+        } else if (fare.refundable) {
+          const fee = p.type === "INF" ? 0 : fare.refundFee;
+          amount = Math.max(0, line.total - fee);
+          ruleCode = "REFUNDABLE";
+          rule = `${fare.name} is refundable minus a ${fee} VND fee; seat and baggage fees are not refunded.`;
+        } else {
+          amount = line.vat + line.airportFee;
+          ruleCode = "NON_REFUNDABLE";
+          rule = `${fare.name} is non-refundable: only taxes and airport fees are returned.`;
         }
+        lines.push({ segmentId: segment.segmentId, passengerId: p.id, amount, ruleCode, rule });
       }
-      const paid = this.totals(booking).amountPaid;
-      booking.refund = { amount: Math.min(paid, sum(lines.map((l) => l.amount))), createdAt: now, lines };
     }
+    booking.refund = { amount: sum(lines.map((l) => l.amount)), createdAt: now, lines };
     booking.status = "CANCELLED";
     booking.cancelledAt = now;
     booking.cancelReason = reason;
@@ -650,7 +581,6 @@ export class BookingService {
   // -------------------------------------------------------------------- admin
 
   adminListBookings(filter: { status?: BookingStatus; flightId?: string; query?: string; limit?: number; offset?: number }) {
-    this.sweepExpired();
     const q = filter.query ? normalizeText(filter.query) : "";
     const flightId = filter.flightId?.toUpperCase();
     const matches = this.state.bookings
@@ -660,9 +590,9 @@ export class BookingService {
         (b) =>
           !q ||
           normalizeText(b.pnr) === q ||
-          normalizeText(b.contact.email).includes(q) ||
+          normalizeText(b.contact.email ?? "").includes(q) ||
           b.contact.phone.includes(q) ||
-          b.passengers.some((p) => normalizeText(`${p.firstName} ${p.lastName}`).includes(q)),
+          b.passengers.some((p) => normalizeText(p.name).includes(q)),
       )
       .sort((a, b) => b.createdAt - a.createdAt);
     const offset = filter.offset ?? 0;
@@ -676,12 +606,12 @@ export class BookingService {
         return {
           pnr: b.pnr,
           status: b.status,
+          channel: b.channel,
           createdAt: iso(b.createdAt),
-          contactEmail: b.contact.email,
-          passengers: b.passengers.map((p) => `${p.lastName}/${p.firstName} (${p.type})`),
+          contact: b.contact,
+          passengers: b.passengers.map((p) => `${p.name} (${p.type})`),
           segments: b.segments.map((s) => s.flightId),
           total: t.total,
-          amountPaid: t.amountPaid,
           refunded: t.refunded,
         };
       }),
@@ -689,36 +619,75 @@ export class BookingService {
   }
 
   adminGetBooking(pnr: string) {
-    this.sweepExpired();
     return this.bookingView(this.requireBooking(pnr));
   }
 
-  adminUpdateFlight(flightId: string, change: FlightOverride) {
-    const flight = this.requireFlight(flightId);
-    const current = change.clear ? {} : (this.state.flightOverrides[flight.flightId] ?? {});
-    const next: FlightOverride = { ...current };
-    if (change.status !== undefined) next.status = change.status;
-    if (change.delayMinutes !== undefined) next.delayMinutes = change.delayMinutes;
-    if (change.gate !== undefined) next.gate = change.gate;
-    if (change.priceMultiplier !== undefined) next.priceMultiplier = change.priceMultiplier;
-    if (next.status === "SCHEDULED") next.delayMinutes = change.delayMinutes ?? 0;
-    if (next.status === "DELAYED" && !next.delayMinutes) {
-      throw new BookingError("INVALID_REQUEST", "Set delayMinutes > 0 when status is DELAYED.");
-    }
-    if (next.gate === "") delete next.gate;
-    if (next.priceMultiplier === 1) delete next.priceMultiplier;
-    if (next.status === "SCHEDULED" && !next.delayMinutes) {
-      delete next.status;
-      delete next.delayMinutes;
-    }
-    if (Object.keys(next).length === 0) delete this.state.flightOverrides[flight.flightId];
-    else this.state.flightOverrides[flight.flightId] = next;
-    this.save();
-    const affected = this.state.bookings.filter((b) => (b.status === "HELD" || b.status === "TICKETED") && b.segments.some((s) => s.flightId === flight.flightId));
-    return { flight: this.flightSummary(flight), override: this.state.flightOverrides[flight.flightId] ?? null, affectedBookings: affected.map((b) => b.pnr) };
+  /** Seat map plus who sits where (confirmed bookings only; baseline load has no names) and the seats the admin blocked. */
+  adminSeatMap(flightId: string) {
+    const map = this.getSeatMap(flightId);
+    const blockedSeats = this.state.flightOverrides[map.flightId]?.blockedSeats ?? [];
+    const occupants = this.activeBookings().flatMap((b) => {
+      const seg = b.segments.find((s) => s.flightId === map.flightId);
+      if (!seg) return [];
+      return b.seats
+        .filter((x) => x.segmentId === seg.segmentId)
+        .map((x) => {
+          const p = b.passengers.find((q) => q.id === x.passengerId)!;
+          return { seatNumber: x.seatNumber, pnr: b.pnr, passenger: p.name };
+        });
+    });
+    return { ...map, occupants, blockedSeats };
   }
 
-  /** Every flight of a route on a date, including cancelled and departed ones. */
+  /** Changes the departure time and/or duration of any flight. The date and route stay (they make the flightId). */
+  adminUpdateFlight(flightId: string, input: { departureTime?: string; durationMinutes?: number }) {
+    const flight = this.requireFlight(flightId);
+    if (this.statusOf(flight) !== "SCHEDULED") throw new BookingError("FLIGHT_DEPARTED", `Flight ${flight.flightId} is boarding or has departed.`);
+    if (input.departureTime === undefined && input.durationMinutes === undefined) {
+      throw new BookingError("INVALID_REQUEST", "Give departureTime (HH:MM) and/or durationMinutes.");
+    }
+    if (input.departureTime !== undefined && !TIME_RE.test(input.departureTime)) {
+      throw new BookingError("INVALID_TIME", "departureTime must be HH:MM (24h, local time at the origin).");
+    }
+    const d = input.durationMinutes;
+    if (d !== undefined && (!Number.isInteger(d) || d < 20 || d > 1200)) {
+      throw new BookingError("INVALID_REQUEST", "durationMinutes must be a whole number between 20 and 1200.");
+    }
+    const o = { ...this.state.flightOverrides[flight.flightId] };
+    if (input.departureTime !== undefined) o.departureTime = input.departureTime;
+    if (d !== undefined) o.durationMinutes = d;
+    const updated = this.applyOverride(flight, o);
+    if (updated.departureUtc <= this.now()) throw new BookingError("INVALID_TIME", "The new departure time has already passed.");
+    this.state.flightOverrides[flight.flightId] = o;
+    this.save();
+    return this.adminFlightRow(updated);
+  }
+
+  /** Closes (blocked: true) or reopens one seat. Seats already taken cannot be blocked. */
+  adminSetSeatBlocked(flightId: string, seatNumber: string, blocked: boolean) {
+    const flight = this.requireFlight(flightId);
+    const seat = seatNumber.trim().toUpperCase();
+    if (!this.seatsOf(aircraftOf(flight)).some((s) => s.seat === seat)) {
+      throw new BookingError("INVALID_SEAT", `Seat ${seat} does not exist on ${flight.flightNumber} (${aircraftOf(flight).name}).`);
+    }
+    const o = { ...this.state.flightOverrides[flight.flightId] };
+    const list = new Set(o.blockedSeats ?? []);
+    if (blocked && !list.has(seat)) {
+      if (this.occupiedSeats(flight).has(seat)) throw new BookingError("SEAT_TAKEN", `Seat ${seat} is already taken.`);
+      list.add(seat);
+    } else if (!blocked) list.delete(seat);
+    o.blockedSeats = [...list].sort();
+    this.state.flightOverrides[flight.flightId] = o;
+    this.save();
+    return this.adminSeatMap(flight.flightId);
+  }
+
+  adminCancelBooking(pnr: string, reason?: string) {
+    const b = this.requireBooking(pnr);
+    return this.cancelBooking(b.pnr, b.passengers[0].name, reason ?? "Cancelled by admin");
+  }
+
+  /** Flights of a route on a date (generated and admin-added) that can still be booked. */
   adminListFlights(origin: string, destination: string, date: string) {
     const from = this.resolveAirport(origin, "origin");
     const to = this.resolveAirport(destination, "destination");
@@ -727,92 +696,140 @@ export class BookingService {
       origin: from.code,
       destination: to.code,
       date,
-      routeExists: routeExists(from.code, to.code),
-      flights: flightsOn(from.code, to.code, date).map((f) => this.adminFlightRow(f)),
+      routeExists: this.routeExists(from.code, to.code),
+      flights: this.flightsOn(from.code, to.code, date).filter((f) => this.isBookable(f)).map((f) => this.adminFlightRow(f)),
     };
   }
 
-  /** Flights that have at least one active (HELD/TICKETED) booking, soonest first. */
-  adminBookedFlights() {
-    this.sweepExpired();
-    const ids = new Set(this.activeBookings().flatMap((b) => b.segments.map((s) => s.flightId)));
-    return {
-      flights: [...ids]
-        .map((id) => this.requireFlight(id))
-        .sort((a, b) => a.departureUtc - b.departureUtc)
-        .map((f) => this.adminFlightRow(f)),
+  adminCreateFlight(input: CustomFlightInput) {
+    const airline = AIRLINE_BY_CODE.get(String(input.airline ?? "").trim().toUpperCase());
+    if (!airline) throw new BookingError("UNKNOWN_AIRLINE", `Unknown airline "${input.airline}". Known: ${[...AIRLINE_BY_CODE.keys()].join(", ")}.`);
+    let flightNumber = String(input.flightNumber ?? "").replace(/\s+/g, "").toUpperCase();
+    if (/^\d{3,4}$/.test(flightNumber)) flightNumber = airline.code + flightNumber;
+    if (!/^[A-Z]{2}\d{3,4}$/.test(flightNumber) || !flightNumber.startsWith(airline.code)) {
+      throw new BookingError("INVALID_FLIGHT_NUMBER", `Flight number must be ${airline.code} followed by 3-4 digits, e.g. ${airline.code}1234.`);
+    }
+    const origin = this.resolveAirport(String(input.origin ?? ""), "origin");
+    const destination = this.resolveAirport(String(input.destination ?? ""), "destination");
+    if (origin.code === destination.code) throw new BookingError("INVALID_ROUTE", "Origin and destination must differ.");
+    this.validateTravelDate(input.date, "date");
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(input.departureTime ?? "")) {
+      throw new BookingError("INVALID_TIME", "departureTime must be HH:MM (24h, local time at the origin).");
+    }
+    const durationMinutes = input.durationMinutes ?? defaultDurationMinutes(origin, destination);
+    if (!Number.isInteger(durationMinutes) || durationMinutes < 20 || durationMinutes > 1200) {
+      throw new BookingError("INVALID_REQUEST", "durationMinutes must be a whole number between 20 and 1200.");
+    }
+    const far = defaultDurationMinutes(origin, destination) > 220;
+    const aircraft = (input.aircraft || (!airline.lowCost && far ? "B789" : "A321")).toUpperCase();
+    if (!AIRCRAFT[aircraft]) throw new BookingError("INVALID_REQUEST", `aircraft must be one of ${Object.keys(AIRCRAFT).join(", ")}.`);
+    if (input.basePrice !== undefined && (!Number.isInteger(input.basePrice) || input.basePrice < 50_000 || input.basePrice > 100_000_000)) {
+      throw new BookingError("INVALID_REQUEST", "basePrice must be a whole number of VND between 50,000 and 100,000,000.");
+    }
+    const flightId = makeFlightId(flightNumber, origin.code, destination.code, input.date);
+    if (this.findFlight(flightId) || this.flightsByNumber(flightNumber, input.date).length > 0) {
+      throw new BookingError("FLIGHT_EXISTS", `Flight ${flightNumber} already operates on ${input.date}. Choose another flight number.`);
+    }
+    const def: CustomFlightDef = {
+      flightNumber,
+      airline: airline.code,
+      origin: origin.code,
+      destination: destination.code,
+      date: input.date,
+      departureTime: input.departureTime,
+      durationMinutes,
+      aircraft,
+      ...(input.basePrice ? { basePrice: input.basePrice } : {}),
+      createdAt: this.now(),
     };
+    const flight = buildCustomFlight(def);
+    if (flight.departureUtc - CHECKIN_CLOSE_MINUTES * MINUTE <= this.now()) {
+      throw new BookingError("INVALID_TIME", "The departure time has already passed (or is less than 45 minutes away).");
+    }
+    this.state.customFlights.push(def);
+    this.save();
+    return this.adminFlightRow(flight);
   }
 
-  adminCancelBooking(pnr: string, reason?: string) {
-    const b = this.requireBooking(pnr);
-    return this.cancelBooking(b.pnr, b.passengers[0].lastName, reason ?? "Cancelled by admin");
+  adminDeleteFlight(flightId: string) {
+    const id = flightId.trim().toUpperCase();
+    const index = this.state.customFlights.findIndex((d) => makeFlightId(d.flightNumber, d.origin, d.destination, d.date) === id);
+    if (index < 0) {
+      if (findFlight(id)) throw new BookingError("NOT_DELETABLE", "Generated flights cannot be deleted, only flights added by the admin.");
+      throw new BookingError("FLIGHT_NOT_FOUND", `No flight with id "${flightId}".`);
+    }
+    const used = this.state.bookings.filter((b) => b.segments.some((s) => s.flightId === id));
+    if (used.length > 0) {
+      throw new BookingError("FLIGHT_HAS_BOOKINGS", `Flight ${id} has bookings (${used.map((b) => b.pnr).join(", ")}) and cannot be deleted.`);
+    }
+    this.state.customFlights.splice(index, 1);
+    delete this.state.flightOverrides[id];
+    this.save();
+    return { deleted: id };
   }
 
-  /** Records an offline payment (bank transfer / e-wallet) for the balance due. */
-  adminPayBooking(pnr: string, method: "BANK_TRANSFER" | "EWALLET") {
-    const b = this.requireBooking(pnr);
-    return this.payBooking(b.pnr, b.passengers[0].lastName, { method });
+  adminReset() {
+    const removed = { bookingsRemoved: this.state.bookings.length, flightsRemoved: this.state.customFlights.length };
+    this.state = emptyState();
+    this.save();
+    return { reset: true, ...removed };
   }
 
   private adminFlightRow(f: Flight) {
     const active = this.activeBookings().filter((b) => b.segments.some((s) => s.flightId === f.flightId));
-    const fares = this.fareOptions(f, { adults: 1, children: 0, infants: 0 }).filter((o) => o.available);
+    const fares = this.fareOptions(f, { adults: 1, children: 0, infants: 0 });
+    const available = fares.filter((o) => o.available);
+    const o = this.state.flightOverrides[f.flightId];
     return {
       ...this.flightSummary(f),
+      custom: f.custom === true,
+      timeChanged: o?.departureTime !== undefined || o?.durationMinutes !== undefined,
+      blockedSeats: o?.blockedSeats?.length ?? 0,
       bookable: this.isBookable(f),
-      override: this.state.flightOverrides[f.flightId] ?? null,
-      cabins: aircraftOf(f).cabins.map((c) => ({
-        cabin: c.cabin,
-        capacity: this.capacity(f, c.cabin),
-        seatsAvailable: this.availableSeats(f, c.cabin),
-      })),
-      lowestPricePerAdult: fares.length ? Math.min(...fares.map((o) => o.pricePerAdult)) : null,
+      cabins: this.cabinsOf(f),
+      lowestPricePerAdult: available.length ? Math.min(...available.map((o) => o.pricePerAdult)) : null,
+      fares: fares.map((o) => ({ fareCode: o.fareCode, fareName: o.fareName, cabin: o.cabin, available: o.available, seatsLeft: o.seatsLeft, pricePerAdult: o.pricePerAdult, checkedBaggageKg: o.checkedBaggageKg })),
       bookings: active.map((b) => b.pnr),
       passengers: sum(active.map((b) => b.passengers.length)),
     };
   }
 
-  adminStats() {
-    this.sweepExpired();
-    const byStatus: Record<BookingStatus, number> = { HELD: 0, TICKETED: 0, CANCELLED: 0, EXPIRED: 0 };
-    const routes = new Map<string, number>();
-    let collected = 0;
-    let refunded = 0;
-    for (const b of this.state.bookings) {
-      byStatus[b.status]++;
-      const t = this.totals(b);
-      collected += t.amountPaid;
-      refunded += t.refunded;
-      for (const s of b.segments) {
-        const route = s.flightId.split("-").slice(1, 3).join("-");
-        routes.set(route, (routes.get(route) ?? 0) + 1);
-      }
+  // ------------------------------------------------------------ flight lookup
+
+  private flightsOn(origin: string, destination: string, date: string): Flight[] {
+    const custom = this.state.customFlights
+      .filter((d) => d.origin === origin && d.destination === destination && d.date === date)
+      .map(buildCustomFlight);
+    return [...flightsOn(origin, destination, date), ...custom].map((f) => this.applyOverride(f)).sort((a, b) => a.departureUtc - b.departureUtc);
+  }
+
+  private findFlight(flightId: string): Flight | undefined {
+    const id = flightId.trim().toUpperCase();
+    const def = this.state.customFlights.find((d) => makeFlightId(d.flightNumber, d.origin, d.destination, d.date) === id);
+    const f = def ? buildCustomFlight(def) : findFlight(id);
+    return f && this.applyOverride(f);
+  }
+
+  private flightsByNumber(flightNumber: string, date: string): Flight[] {
+    const number = flightNumber.replace(/\s+/g, "").toUpperCase();
+    const custom = this.state.customFlights.filter((d) => d.flightNumber === number && d.date === date).map(buildCustomFlight);
+    return [...findByFlightNumber(number, date), ...custom].map((f) => this.applyOverride(f));
+  }
+
+  /** Applies the admin's time change, if any (the given override, or the stored one). */
+  private applyOverride(f: Flight, o = this.state.flightOverrides[f.flightId]): Flight {
+    if (!o || (o.departureTime === undefined && o.durationMinutes === undefined)) return f;
+    let departureUtc = f.departureUtc;
+    if (o.departureTime) {
+      const [hh, mm] = o.departureTime.split(":").map(Number);
+      departureUtc = parseDate(f.date, "date") + (hh * 60 + mm) * MINUTE - f.origin.utcOffset * HOUR;
     }
-    return {
-      now: iso(this.now()),
-      clockOffsetMinutes: Math.round(this.state.clockOffsetMs / MINUTE),
-      bookings: { total: this.state.bookings.length, ...byStatus },
-      ticketedPassengers: sum(this.state.bookings.filter((b) => b.status === "TICKETED").map((b) => b.passengers.length)),
-      revenueVnd: { collected, refunded, net: collected - refunded },
-      topRoutes: [...routes.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([route, segments]) => ({ route, segments })),
-      flightOverrides: Object.keys(this.state.flightOverrides).length,
-    };
+    const durationMinutes = o.durationMinutes ?? f.durationMinutes;
+    return { ...f, departureUtc, durationMinutes, arrivalUtc: departureUtc + durationMinutes * MINUTE };
   }
 
-  adminTimeTravel(advanceMinutes?: number, reset?: boolean) {
-    if (reset) this.state.clockOffsetMs = 0;
-    if (advanceMinutes) this.state.clockOffsetMs += advanceMinutes * MINUTE;
-    this.save();
-    const expired = this.sweepExpired();
-    return { now: iso(this.now()), clockOffsetMinutes: Math.round(this.state.clockOffsetMs / MINUTE), holdsExpired: expired };
-  }
-
-  adminReset() {
-    const removed = this.state.bookings.length;
-    this.state = emptyState();
-    this.save();
-    return { reset: true, bookingsRemoved: removed };
+  private routeExists(origin: string, destination: string): boolean {
+    return routeExists(origin, destination) || this.state.customFlights.some((d) => d.origin === origin && d.destination === destination);
   }
 
   // ------------------------------------------------------------------ helpers
@@ -826,10 +843,10 @@ export class BookingService {
   ) {
     const airline = input.airline?.toUpperCase();
     const leg = (d: string) =>
-      flightsOn(from.code, to.code, d)
+      this.flightsOn(from.code, to.code, d)
         .filter((f) => this.isBookable(f))
         .filter((f) => !airline || f.airline.code === airline);
-    let flights = leg(date)
+    const flights = leg(date)
       .map((f) => {
         const fares = this.fareOptions(f, pax).filter((o) => !input.cabin || o.cabin === input.cabin);
         const cheapest = fares.filter((o) => o.available).map((o) => o.pricePerAdult);
@@ -854,7 +871,7 @@ export class BookingService {
       flights: flights.map((x) => ({ ...this.flightSummary(x.flight), lowestPricePerAdult: x.lowest ?? null, fares: x.fares })),
     };
     if (flights.length === 0) {
-      if (!routeExists(from.code, to.code)) {
+      if (!this.routeExists(from.code, to.code)) {
         result.message =
           `No direct flights between ${from.code} and ${to.code}. Domestic routes go through HAN, SGN or DAD; ` +
           `international flights use ${[...INTL_GATEWAYS].join(", ")}. Search each leg separately (e.g. ${from.code}→SGN, then SGN→${to.code}).`;
@@ -874,9 +891,7 @@ export class BookingService {
 
   private flightSummary(f: Flight) {
     const status = this.statusOf(f);
-    const ov = this.state.flightOverrides[f.flightId];
     const nearDeparture = f.departureUtc - this.now() < DAY;
-    const gate = ov?.gate ?? (nearDeparture ? String(1 + (hash32(f.flightId) % 30)) : undefined);
     return {
       flightId: f.flightId,
       flightNumber: f.flightNumber,
@@ -889,34 +904,26 @@ export class BookingService {
       durationMinutes: f.durationMinutes,
       stops: 0,
       international: f.international,
-      status: status.status,
-      ...(status.delayMinutes
-        ? {
-            delayMinutes: status.delayMinutes,
-            estimatedDepartureTime: formatLocalTime(f.departureUtc + status.delayMinutes * MINUTE, f.origin.utcOffset),
-            estimatedArrivalTime: formatLocalTime(f.arrivalUtc + status.delayMinutes * MINUTE, f.destination.utcOffset),
-          }
-        : {}),
-      ...(gate && status.status !== "CANCELLED" ? { gate } : {}),
+      status,
+      ...(nearDeparture ? { gate: String(1 + (hash32(f.flightId) % 30)) } : {}),
     };
   }
 
-  private statusOf(f: Flight): { status: FlightStatus; delayMinutes: number } {
-    const ov = this.state.flightOverrides[f.flightId];
-    if (ov?.status === "CANCELLED") return { status: "CANCELLED", delayMinutes: 0 };
-    const delay = ov?.delayMinutes ?? 0;
-    const dep = f.departureUtc + delay * MINUTE;
-    const arr = f.arrivalUtc + delay * MINUTE;
+  private statusOf(f: Flight): FlightStatus {
     const now = this.now();
-    const status: FlightStatus =
-      now >= arr ? "ARRIVED" : now >= dep ? "DEPARTED" : now >= dep - 40 * MINUTE ? "BOARDING" : delay > 0 ? "DELAYED" : "SCHEDULED";
-    return { status, delayMinutes: delay };
+    return now >= f.arrivalUtc ? "ARRIVED" : now >= f.departureUtc ? "DEPARTED" : now >= f.departureUtc - 40 * MINUTE ? "BOARDING" : "SCHEDULED";
   }
 
   private isBookable(f: Flight): boolean {
-    const s = this.statusOf(f);
-    if (s.status !== "SCHEDULED" && s.status !== "DELAYED") return false;
-    return this.now() < f.departureUtc + s.delayMinutes * MINUTE - CHECKIN_CLOSE_MINUTES * MINUTE;
+    return this.now() < f.departureUtc - CHECKIN_CLOSE_MINUTES * MINUTE;
+  }
+
+  private cabinsOf(f: Flight) {
+    return aircraftOf(f).cabins.map((c) => ({
+      cabin: c.cabin,
+      capacity: this.capacity(f, c.cabin),
+      seatsAvailable: this.availableSeats(f, c.cabin),
+    }));
   }
 
   private fareOptions(f: Flight, pax: { adults: number; children: number; infants: number }) {
@@ -928,7 +935,7 @@ export class BookingService {
         const capacity = this.capacity(f, fare.cabin);
         const seatsLeft = this.availableSeats(f, fare.cabin);
         // The cheapest bucket closes when the cabin is nearly full.
-        const liteClosed = code === "ECO_LITE" && (capacity - seatsLeft + seatsNeeded) / capacity > 0.9;
+        const liteClosed = code === "ECO" && (capacity - seatsLeft + seatsNeeded) / capacity > 0.9;
         const adult = this.quote(f, code, "ADT");
         const child = this.quote(f, code, "CHD");
         const infant = this.quote(f, code, "INF");
@@ -953,21 +960,70 @@ export class BookingService {
 
   private quote(f: Flight, code: FareCode, type: PassengerType) {
     const fare = FARE_FAMILIES[code];
-    let base = f.international ? 1_200_000 + f.distanceKm * 1_000 : 400_000 + f.distanceKm * 1_100;
-    if (f.airline.lowCost) base *= 0.72;
-    const hour = Math.floor(((f.departureUtc + f.origin.utcOffset * HOUR) % DAY) / HOUR);
-    const timeOfDay = (hour >= 6 && hour < 9) || (hour >= 17 && hour < 20) ? 1.12 : hour >= 22 || hour < 6 ? 0.85 : 1;
-    const daysUntil = (f.departureUtc - this.now()) / DAY;
-    const advance = daysUntil <= 3 ? 1.6 : daysUntil <= 7 ? 1.3 : daysUntil <= 14 ? 1.12 : daysUntil >= 45 ? 0.9 : 1;
-    const weekday = new Date(parseDate(f.date, "date")).getUTCDay();
-    const weekend = weekday === 5 || weekday === 0 ? 1.08 : 1;
-    const demand = 0.9 + f.baseLoad * 0.3;
-    const multiplier = this.state.flightOverrides[f.flightId]?.priceMultiplier ?? 1;
-    const adultBase = roundMoney(base * timeOfDay * advance * weekend * peakFactor(f.date).factor * demand * f.priceNoise * multiplier * fare.priceFactor);
+    let adultBase: number;
+    if (f.basePrice) {
+      adultBase = roundMoney(f.basePrice * fare.priceFactor);
+    } else {
+      let base = f.international ? 1_200_000 + f.distanceKm * 1_000 : 400_000 + f.distanceKm * 1_100;
+      if (f.airline.lowCost) base *= 0.72;
+      const hour = Math.floor(((f.departureUtc + f.origin.utcOffset * HOUR) % DAY) / HOUR);
+      const timeOfDay = (hour >= 6 && hour < 9) || (hour >= 17 && hour < 20) ? 1.12 : hour >= 22 || hour < 6 ? 0.85 : 1;
+      const daysUntil = (f.departureUtc - this.now()) / DAY;
+      const advance = daysUntil <= 3 ? 1.6 : daysUntil <= 7 ? 1.3 : daysUntil <= 14 ? 1.12 : daysUntil >= 45 ? 0.9 : 1;
+      const weekday = new Date(parseDate(f.date, "date")).getUTCDay();
+      const weekend = weekday === 5 || weekday === 0 ? 1.08 : 1;
+      const demand = 0.9 + f.baseLoad * 0.3;
+      adultBase = roundMoney(base * timeOfDay * advance * weekend * peakFactor(f.date).factor * demand * f.priceNoise * fare.priceFactor);
+    }
     const baseFare = type === "ADT" ? adultBase : type === "CHD" ? roundMoney(adultBase * 0.75) : Math.max(100_000, roundMoney(adultBase * 0.1));
     const vat = roundMoney(baseFare * 0.1);
     const airportFee = f.international ? (type === "INF" ? 150_000 : 450_000) : type === "INF" ? 0 : 100_000;
     return { baseFare, vat, airportFee, total: baseFare + vat + airportFee };
+  }
+
+  /** Validates seat requests against the booking and the flights; returns the seat lines without storing them. */
+  private planSeats(booking: Booking, requests: { passengerId: string; segmentId: string; seatNumber: string }[]): SeatLine[] {
+    const planned = new Set<string>();
+    return requests.map((r) => {
+      const passenger = this.requirePassenger(booking, r.passengerId);
+      const segment = this.requireSegment(booking, r.segmentId);
+      const flight = this.requireFlight(segment.flightId);
+      if (!this.isBookable(flight)) throw new BookingError("FLIGHT_NOT_BOOKABLE", `Seat selection for ${flight.flightId} is closed.`);
+      if (passenger.type === "INF") throw new BookingError("INFANT_NO_SEAT", `${passenger.id} is an infant and travels on an adult's lap.`);
+      const seatNumber = r.seatNumber.trim().toUpperCase();
+      const seat = this.seatsOf(aircraftOf(flight)).find((s) => s.seat === seatNumber);
+      if (!seat) throw new BookingError("INVALID_SEAT", `Seat ${seatNumber} does not exist on ${flight.flightNumber} (${aircraftOf(flight).name}).`);
+      if (seat.cabin !== segment.cabin) {
+        throw new BookingError("WRONG_CABIN", `Seat ${seatNumber} is in ${seat.cabin}, but the fare ${segment.fareCode} is ${segment.cabin}.`);
+      }
+      if (seat.category === "EXTRA_LEGROOM" && passenger.type === "CHD") {
+        throw new BookingError("SEAT_RESTRICTED", `Children cannot sit in exit/bulkhead row ${seat.row}.`);
+      }
+      const taken = this.occupiedSeats(flight, booking.pnr);
+      const ownOther = booking.seats.find((s) => s.segmentId === segment.segmentId && s.seatNumber === seatNumber && s.passengerId !== passenger.id);
+      const key = `${segment.segmentId}:${seatNumber}`;
+      if (taken.has(seatNumber) || (ownOther && !requests.some((x) => x.passengerId === ownOther.passengerId && x.segmentId === segment.segmentId)) || planned.has(key)) {
+        throw new BookingError("SEAT_TAKEN", `Seat ${seatNumber} on ${flight.flightNumber} is not available. Call get_seat_map for free seats.`);
+      }
+      planned.add(key);
+      return { passengerId: passenger.id, segmentId: segment.segmentId, seatNumber, fee: this.seatFee(flight, segment.fareCode, seat.category) };
+    });
+  }
+
+  /** Validates extra baggage requests; extraKg 0 means remove. */
+  private planBaggage(booking: Booking, items: { passengerId: string; segmentId: string; extraKg: number }[]): BaggageLine[] {
+    return items.map((item) => {
+      const passenger = this.requirePassenger(booking, item.passengerId);
+      const segment = this.requireSegment(booking, item.segmentId);
+      const flight = this.requireFlight(segment.flightId);
+      if (!this.isBookable(flight)) throw new BookingError("FLIGHT_NOT_BOOKABLE", `Baggage changes for ${flight.flightId} are closed.`);
+      if (item.extraKg === 0) return { passengerId: passenger.id, segmentId: segment.segmentId, extraKg: 0, fee: 0 };
+      const price = BAGGAGE_PACKAGES[item.extraKg];
+      if (price === undefined) {
+        throw new BookingError("INVALID_BAGGAGE", `extraKg must be one of ${Object.keys(BAGGAGE_PACKAGES).join(", ")} (or 0 for none).`);
+      }
+      return { passengerId: passenger.id, segmentId: segment.segmentId, extraKg: item.extraKg, fee: price * (flight.international ? 2 : 1) };
+    });
   }
 
   private seatFee(f: Flight, code: FareCode, category: SeatInfo["category"]): number {
@@ -1000,7 +1056,7 @@ export class BookingService {
     return seats;
   }
 
-  /** Seats sold to mock "other" customers: fixed per flight. */
+  /** Seats sold to mock "other" customers: fixed per flight (none on admin-added flights). */
   private baselineOccupied(f: Flight): Set<string> {
     const cached = this.baselineCache.get(f.flightId);
     if (cached) return cached;
@@ -1020,6 +1076,7 @@ export class BookingService {
 
   private occupiedSeats(f: Flight, excludePnr?: string): Set<string> {
     const taken = new Set(this.baselineOccupied(f));
+    for (const s of this.state.flightOverrides[f.flightId]?.blockedSeats ?? []) taken.add(s);
     for (const b of this.activeBookings()) {
       if (b.pnr === excludePnr) continue;
       for (const s of b.seats) {
@@ -1036,22 +1093,23 @@ export class BookingService {
   private availableSeats(f: Flight, cabin: Cabin): number {
     const seats = this.seatsOf(aircraftOf(f));
     const baseline = this.baselineOccupied(f);
-    const baselineInCabin = seats.filter((s) => s.cabin === cabin && baseline.has(s.seat)).length;
-    let held = 0;
+    const blocked = new Set(this.state.flightOverrides[f.flightId]?.blockedSeats ?? []);
+    const baselineInCabin = seats.filter((s) => s.cabin === cabin && (baseline.has(s.seat) || blocked.has(s.seat))).length;
+    let booked = 0;
     for (const b of this.activeBookings()) {
       if (b.segments.some((s) => s.flightId === f.flightId && s.cabin === cabin)) {
-        held += b.passengers.filter((p) => p.type !== "INF").length;
+        booked += b.passengers.filter((p) => p.type !== "INF").length;
       }
     }
-    return Math.max(0, this.capacity(f, cabin) - baselineInCabin - held);
+    return Math.max(0, this.capacity(f, cabin) - baselineInCabin - booked);
   }
 
   private activeBookings(): Booking[] {
-    return this.state.bookings.filter((b) => b.status === "HELD" || b.status === "TICKETED");
+    return this.state.bookings.filter((b) => b.status === "CONFIRMED");
   }
 
   private directDestinations(code: string): string[] {
-    return [...AIRPORT_BY_CODE.keys()].filter((d) => routeSchedule(code, d).length > 0);
+    return [...AIRPORT_BY_CODE.keys()].filter((d) => routeSchedule(code, d).length > 0 || this.state.customFlights.some((c) => c.origin === code && c.destination === d));
   }
 
   private resolveAirport(input: string, field: string): Airport {
@@ -1111,12 +1169,11 @@ export class BookingService {
     const international = flights.some((f) => f.international);
     const passengers = input.map((p, i): Passenger => {
       const id = `P${i + 1}`;
-      const firstName = toTicketName(p.firstName);
-      const lastName = toTicketName(p.lastName);
-      if (!NAME_RE.test(firstName) || !NAME_RE.test(lastName)) {
-        throw new BookingError("INVALID_NAME", `${id}: names may contain letters, spaces, hyphens and apostrophes only (got "${p.lastName}, ${p.firstName}").`);
+      const name = toTicketName(String(p.name ?? ""));
+      if (!NAME_RE.test(name)) {
+        throw new BookingError("INVALID_NAME", `${id}: name may contain letters, spaces, hyphens and apostrophes only, up to 60 characters (got "${p.name ?? ""}").`);
       }
-      const dob = parseDate(p.dateOfBirth, `${id}.dateOfBirth`);
+      const dob = parseDate(String(p.dateOfBirth ?? ""), `${id}.dateOfBirth`);
       if (dob > parseDate(this.todayVN(), "today")) throw new BookingError("INVALID_PASSENGERS", `${id}: dateOfBirth is in the future.`);
       const age = ageOn(dob, firstDay);
       const expected: PassengerType = age >= 12 ? "ADT" : age >= 2 ? "CHD" : "INF";
@@ -1126,66 +1183,74 @@ export class BookingService {
           `${id} is ${age} years old on ${flights[0].date}, so the type must be ${expected} (ADT 12+, CHD 2-11, INF under 2), not ${p.type}.`,
         );
       }
+      const titles = p.type === "ADT" ? ADULT_TITLES : CHILD_TITLES;
+      if (!titles.includes(p.title)) {
+        throw new BookingError("INVALID_TITLE", `${id}: title must be one of ${titles.join(", ")} for ${p.type === "ADT" ? "adults" : "children and infants"}.`);
+      }
       const nationality = (p.nationality ?? "VN").toUpperCase();
       if (!/^[A-Z]{2}$/.test(nationality)) throw new BookingError("INVALID_PASSENGERS", `${id}: nationality must be an ISO 3166 alpha-2 code like VN.`);
+      if (!p.document?.number?.trim()) {
+        throw new BookingError("DOCUMENT_REQUIRED", `${id}: an ID document is required for every passenger (NATIONAL_ID = CCCD for domestic flights, PASSPORT for international).`);
+      }
       let document: DocumentInput | undefined;
-      if (p.document) {
+      {
         const number = p.document.number.replace(/\s/g, "").toUpperCase();
         if (p.document.type === "PASSPORT" && !/^[A-Z0-9]{6,12}$/.test(number)) {
           throw new BookingError("INVALID_DOCUMENT", `${id}: passport number must be 6-12 letters/digits.`);
         }
         if (p.document.type === "NATIONAL_ID" && !/^\d{9,12}$/.test(number)) {
-          throw new BookingError("INVALID_DOCUMENT", `${id}: national ID (CCCD/CMND) must be 9-12 digits.`);
+          throw new BookingError("INVALID_DOCUMENT", `${id}: national ID (CCCD) must be 9-12 digits.`);
         }
         document = { ...p.document, number };
+        if (!document.expiryDate) delete document.expiryDate;
+        if (!document.issuingCountry) delete document.issuingCountry;
       }
       if (international) {
         if (document?.type !== "PASSPORT") {
-          throw new BookingError("DOCUMENT_REQUIRED", `${id}: international itineraries need a passport (document.type PASSPORT, number, expiryDate).`);
+          throw new BookingError("DOCUMENT_REQUIRED", `${id}: international itineraries need a passport (document.type PASSPORT and number).`);
         }
-        if (!document.expiryDate) throw new BookingError("DOCUMENT_REQUIRED", `${id}: passport expiryDate is required.`);
-        const expiry = parseDate(document.expiryDate, `${id}.document.expiryDate`);
-        if (expiry < lastDeparture + 180 * DAY) {
+        // Expiry is optional; when given, the passport must stay valid 6 months past the last departure.
+        if (document.expiryDate && parseDate(document.expiryDate, `${id}.document.expiryDate`) < lastDeparture + 180 * DAY) {
           throw new BookingError("PASSPORT_EXPIRES_TOO_SOON", `${id}: the passport must be valid for 6 months after the last departure.`);
         }
       }
-      return { id, type: p.type, title: p.title, firstName, lastName, dateOfBirth: p.dateOfBirth, nationality, document };
+      return { id, type: p.type, title: p.title, name, dateOfBirth: p.dateOfBirth, nationality, ...(document ? { document } : {}) };
     });
     const counts = this.paxCounts(passengers);
     this.validatePaxCounts(counts.adults, counts.children, counts.infants);
-    const keys = passengers.map((p) => `${p.firstName}|${p.lastName}|${p.dateOfBirth}`);
+    const keys = passengers.map((p) => `${p.name}|${p.dateOfBirth}`);
     if (new Set(keys).size !== keys.length) throw new BookingError("INVALID_PASSENGERS", "The same passenger is listed twice.");
     return passengers;
   }
 
   private validateContact(contact: CreateBookingInput["contact"]) {
-    const email = contact.email.trim();
-    const phone = contact.phone.replace(/[\s.\-()]/g, "");
-    if (!EMAIL_RE.test(email)) throw new BookingError("INVALID_CONTACT", `Invalid contact email "${contact.email}".`);
-    if (!/^\+?\d{8,15}$/.test(phone)) throw new BookingError("INVALID_CONTACT", `Invalid contact phone "${contact.phone}".`);
-    return { ...(contact.name ? { name: contact.name.trim() } : {}), email, phone };
+    const email = String(contact?.email ?? "").trim();
+    const phone = String(contact?.phone ?? "").replace(/[\s.\-()]/g, "");
+    if (email && !EMAIL_RE.test(email)) throw new BookingError("INVALID_CONTACT", `Invalid contact email "${contact?.email ?? ""}".`);
+    if (!/^\+?\d{8,15}$/.test(phone)) throw new BookingError("INVALID_CONTACT", `Invalid contact phone "${contact?.phone ?? ""}".`);
+    return { ...(contact.name?.trim() ? { name: contact.name.trim() } : {}), ...(email ? { email } : {}), phone };
   }
 
   private requireFlight(flightId: string): Flight {
-    const flight = findFlight(flightId);
+    const flight = this.findFlight(String(flightId ?? ""));
     if (!flight) {
-      throw new BookingError("FLIGHT_NOT_FOUND", `No flight with id "${flightId}". Ids look like SM214-HAN-SGN-20261220 and come from search_flights.`);
+      throw new BookingError("FLIGHT_NOT_FOUND", `No flight with id "${flightId}". Ids look like VN214-HAN-SGN-20270112 and come from search_flights.`);
     }
     return flight;
   }
 
-  private requireBooking(pnr: string, lastName?: string): Booking {
+  /** With a name, it must be the full name of a passenger on the booking (case, diacritics and extra spaces ignored). */
+  private requireBooking(pnr: string, name?: string): Booking {
     const code = pnr.trim().toUpperCase();
     const booking = this.state.bookings.find((b) => b.pnr === code);
-    const nameOk = lastName === undefined || booking?.passengers.some((p) => normalizeText(p.lastName) === normalizeText(lastName));
+    const nameOk = name === undefined || booking?.passengers.some((p) => normalizeText(p.name) === normalizeText(name));
     if (!booking || !nameOk) {
-      throw new BookingError("BOOKING_NOT_FOUND", `No booking ${code} with a passenger named ${lastName ?? ""}. Check the PNR and last name.`.replace(" with a passenger named .", "."));
+      throw new BookingError("BOOKING_NOT_FOUND", `No booking ${code} with a passenger named ${name ?? ""}. Check the PNR and the passenger's full name.`.replace(" with a passenger named .", "."));
     }
     return booking;
   }
 
   private requireActive(b: Booking) {
-    if (b.status === "EXPIRED") throw new BookingError("BOOKING_EXPIRED", `Booking ${b.pnr} expired at ${iso(b.holdExpiresAt)} without payment. Create a new booking.`);
     if (b.status === "CANCELLED") throw new BookingError("BOOKING_CANCELLED", `Booking ${b.pnr} is cancelled.`);
   }
 
@@ -1202,40 +1267,27 @@ export class BookingService {
   }
 
   private totals(b: Booking) {
-    const fares = sum(b.fares.map((f) => f.baseFare));
-    const taxes = sum(b.fares.map((f) => f.vat + f.airportFee));
+    const baseFares = sum(b.fares.map((f) => f.baseFare));
+    const taxesAndFees = sum(b.fares.map((f) => f.vat + f.airportFee));
     const seatFees = sum(b.seats.map((s) => s.fee));
     const baggageFees = sum(b.baggage.map((x) => x.fee));
-    const total = fares + taxes + seatFees + baggageFees;
-    const amountPaid = sum(b.payments.filter((p) => p.status === "SUCCEEDED").map((p) => p.amount));
-    const refunded = b.refund?.amount ?? 0;
-    const active = b.status === "HELD" || b.status === "TICKETED";
-    return { baseFares: fares, taxesAndFees: taxes, seatFees, baggageFees, total, amountPaid, refunded, balanceDue: active ? Math.max(0, total - amountPaid) : 0 };
-  }
-
-  private paymentView(p: PaymentRecord) {
-    return { ...p, createdAt: iso(p.createdAt) };
+    return { baseFares, taxesAndFees, seatFees, baggageFees, total: baseFares + taxesAndFees + seatFees + baggageFees, refunded: b.refund?.amount ?? 0 };
   }
 
   private bookingView(b: Booking) {
-    const totals = this.totals(b);
-    const nextActions: string[] = [];
-    if (b.status === "HELD") {
-      nextActions.push(
-        `pay_booking before ${iso(b.holdExpiresAt)} to issue tickets (balance ${totals.balanceDue} VND)`,
-        "select_seats / add_baggage (optional, before paying)",
-        "cancel_booking to release the seats",
-      );
-    } else if (b.status === "TICKETED") {
-      if (totals.balanceDue > 0) nextActions.push(`pay_booking to pay ${totals.balanceDue} VND for added seats/baggage`);
-      nextActions.push("select_seats / add_baggage (optional)", "cancel_booking (refund follows the fare rules)");
-    }
+    const nextActions =
+      b.status === "CONFIRMED"
+        ? [
+            "Tell the customer the PNR, the ticket numbers and the total price.",
+            "get_booking (PNR + a passenger's full name) to check it later",
+            "cancel_booking only if the customer asks and confirms (refund follows the fare rules)",
+          ]
+        : [];
     return {
       pnr: b.pnr,
       status: b.status,
+      channel: b.channel,
       createdAt: iso(b.createdAt),
-      ...(b.status === "HELD" || b.status === "EXPIRED" ? { holdExpiresAt: iso(b.holdExpiresAt) } : {}),
-      ...(b.ticketedAt ? { ticketedAt: iso(b.ticketedAt) } : {}),
       ...(b.cancelledAt ? { cancelledAt: iso(b.cancelledAt), cancelReason: b.cancelReason ?? null } : {}),
       contact: b.contact,
       passengers: b.passengers.map((p) => ({
@@ -1255,8 +1307,7 @@ export class BookingService {
       }),
       seats: b.seats,
       extraBaggage: b.baggage,
-      price: { currency: "VND", ...totals, lines: b.fares },
-      payments: b.payments.map((p) => this.paymentView(p)),
+      price: { currency: "VND", ...this.totals(b), lines: b.fares },
       ...(b.refund ? { refund: { ...b.refund, createdAt: iso(b.refund.createdAt) } } : {}),
       nextActions,
     };
@@ -1270,24 +1321,23 @@ export class BookingService {
     }
   }
 
-  /** Expires unpaid holds; returns how many expired. */
-  private sweepExpired(): number {
-    const now = this.now();
-    let count = 0;
-    for (const b of this.state.bookings) {
-      if (b.status === "HELD" && b.holdExpiresAt <= now) {
-        b.status = "EXPIRED";
-        b.updatedAt = now;
-        count++;
-      }
-    }
-    if (count > 0) this.save();
-    return count;
-  }
-
   private load(): State {
     if (!this.dataFile || !existsSync(this.dataFile)) return emptyState();
-    return { ...emptyState(), ...(JSON.parse(readFileSync(this.dataFile, "utf8")) as Partial<State>) };
+    const raw = JSON.parse(readFileSync(this.dataFile, "utf8")) as Partial<State>;
+    return {
+      ...emptyState(),
+      ...raw,
+      // Files from older versions may hold bookings in other states, with old fare codes, split passenger names, or on flights that no longer exist.
+      bookings: (raw.bookings ?? []).filter(
+        (b) =>
+          (b.status === "CONFIRMED" || b.status === "CANCELLED") &&
+          Array.isArray(b.tickets) &&
+          b.segments.every((s) => s.fareCode in FARE_FAMILIES) &&
+          b.passengers.every((p) => typeof p.name === "string"),
+      ),
+      customFlights: raw.customFlights ?? [],
+      flightOverrides: raw.flightOverrides ?? {},
+    };
   }
 
   private save() {
@@ -1298,5 +1348,3 @@ export class BookingService {
     renameSync(tmp, this.dataFile);
   }
 }
-
-
