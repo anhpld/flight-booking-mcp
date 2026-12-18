@@ -29,7 +29,7 @@ npx tsx --test test/service.test.ts
 npx tsx --test --test-name-pattern="resolves Vietnamese" test/*.test.ts
 ```
 
-There is no linter configured. Env vars (`PORT`, `HOST`, `MCP_AUTH_TOKEN`, `ADMIN_PASSWORD`, `ENABLE_ADMIN`, `DATA_FILE`) are documented in the README. They are read only in `src/http.ts` and `src/config.ts`.
+There is no linter configured. Env vars (`PORT`, `HOST`, `MCP_AUTH_TOKEN`, `ADMIN_PASSWORD`, `ENABLE_ADMIN`, `DATA_FILE`, `S3_BUCKET`, `S3_KEY`, plus the standard AWS credential vars) are documented in the README and listed in `.env.example`. They are read only in `src/http.ts` and `src/config.ts`. `src/env.ts` (imported first by both entry points) loads `<project>/.env` if present, without overriding real env vars and skipping empty values.
 
 ## Architecture
 
@@ -56,7 +56,10 @@ To add a tool, add a public method to `BookingService`, then call `registerTool`
   - `flightId` = `<flightNumber>-<ORIG>-<DEST>-<YYYYMMDD>` for both sources.
 - **Seats**: occupancy = a deterministic "baseline" load (`baselineOccupied`) plus admin-blocked seats plus seats of `CONFIRMED` bookings.
 - **Atomic booking**: seats and extra baggage requested in `create_booking` (per passenger: `seats[]` in segment order, `extraBaggageKg` on every segment) go through `planSeats` / `planBaggage`, which validate and return lines without mutating. The booking is only pushed and ticket numbers only issued once everything has passed.
-- **Persisted state** is `{bookings, customFlights, flightOverrides, idempotency, ticketSeq}`. It is written atomically (tmp + rename) on every mutation via `save()` to `DATA_FILE`, which defaults to `<project>/data/state.json` (`src/config.ts`; `DATA_FILE=memory` keeps it in RAM). `BookingService` itself has no default: tests construct it without a file. `load()` and the constructor drop bookings from older formats or bookings whose flights no longer resolve.
+- **Persisted state** is `{bookings, customFlights, flightOverrides, idempotency, ticketSeq}`, saved on every mutation via `save()` through a `Storage` (`src/storage.ts`). `storageFromEnv()` in `src/config.ts` picks it:
+  - `S3_BUCKET` set: `S3Storage`. The object is downloaded once (`init()`) before the service is built, so `serviceFromEnv()` is async. Each save queues a background PUT of the latest state, and `flushOnExit` waits for it on SIGTERM. Only one server per object.
+  - Otherwise `FileStorage`, written atomically (tmp + rename) to `DATA_FILE`, default `<project>/data/state.json` (`DATA_FILE=memory` keeps it in RAM).
+  - `BookingService` itself has no default: tests construct it without storage, or with `dataFile` (shorthand for `FileStorage`). `test/storage.test.ts` uses a fake S3 client. `load()` and the constructor drop bookings from older formats or bookings whose flights no longer resolve.
 - **Time** goes through `service.now()` (the injected clock in tests, real time otherwise). Never call `Date.now()` in business logic. Flight status (SCHEDULED/BOARDING/DEPARTED/ARRIVED) and the 45-minute booking cutoff are derived from it.
 - Flight times are airport-local ISO strings with an offset. Timestamps such as `createdAt` are UTC.
 

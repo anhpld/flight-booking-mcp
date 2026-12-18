@@ -16,7 +16,7 @@ npm run dev               # HTTP, tự reload khi sửa code
 npm test                  # test nghiệp vụ, gọi thật qua MCP client, API khách và quản trị qua HTTP
 ```
 
-Biến môi trường:
+Biến môi trường (chạy local có thể ghi vào file `.env` ở thư mục dự án: `cp .env.example .env` rồi điền; biến môi trường thật được ưu tiên hơn file, dòng để trống thì dùng mặc định; `.env` không được commit. Khi deploy thì đặt biến trong phần cấu hình của nền tảng):
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
@@ -25,13 +25,18 @@ Biến môi trường:
 | `MCP_AUTH_TOKEN` | (trống) | Nếu đặt, mọi request `/mcp` phải có `Authorization: Bearer <token>` |
 | `ADMIN_PASSWORD` | (trống) | Nếu đặt, API quản trị `/admin/api` yêu cầu đăng nhập (trình duyệt tự hỏi khi mở chế độ Admin): user `admin` + mật khẩu này. **Nên đặt khi `HOST=0.0.0.0`** |
 | `ENABLE_ADMIN` | `true` | `false` để tắt API quản trị và ẩn chế độ Admin |
-| `DATA_FILE` | `data/state.json` | File JSON lưu đặt chỗ và chuyến bay admin thêm (mặc định nằm trong thư mục dự án, dù chạy từ đâu). `memory` = chỉ lưu RAM, restart là mất |
+| `DATA_FILE` | `data/state.json` | File JSON lưu đặt chỗ và chuyến bay admin thêm (mặc định nằm trong thư mục dự án, dù chạy từ đâu). `memory` = chỉ lưu RAM, restart là mất. Bỏ qua khi có `S3_BUCKET` |
+| `S3_BUCKET` | (trống) | Nếu đặt, dữ liệu lưu trên S3 thay vì file: tải về khi khởi động, ghi đè lên S3 (chạy nền) sau mỗi thay đổi, khi tắt (SIGTERM) chờ ghi xong tối đa 10 giây. **Chỉ chạy 1 bản server** cho mỗi file, nếu không các bản ghi đè nhau. Nên bật Versioning cho bucket |
+| `S3_KEY` | `flight-booking/state.json` | Đường dẫn file trong bucket |
+| `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | (trống) | Quyền S3 theo cách chuẩn của AWS SDK: biến môi trường, `~/.aws/credentials` hoặc IAM role (trên AWS thì không cần key). Cần quyền `s3:GetObject` và `s3:PutObject` trên file đó. Thiếu quyền thì server dừng ngay khi khởi động |
 
 Docker:
 
 ```bash
 docker build -t flight-booking-mcp .
 docker run -p 3000:3000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -v $PWD/data:/app/data flight-booking-mcp
+# hoặc lưu trên S3:
+docker run -p 3000:3000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -e S3_BUCKET=my-bucket -e AWS_REGION=ap-southeast-1   -e AWS_ACCESS_KEY_ID=... -e AWS_SECRET_ACCESS_KEY=... flight-booking-mcp
 ```
 
 Kết nối từ client MCP (stdio):

@@ -1,6 +1,4 @@
 import { randomInt } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
 import {
   AIRCRAFT,
   AIRLINE_BY_CODE,
@@ -47,6 +45,7 @@ import {
   shuffle,
   toTicketName,
 } from "./util.js";
+import { FileStorage, type Storage } from "./storage.js";
 
 export type PassengerType = "ADT" | "CHD" | "INF";
 export type Title = "MR" | "MRS" | "MS" | "MSTR" | "MISS";
@@ -203,7 +202,9 @@ interface SeatInfo {
 export interface ServiceOptions {
   /** Clock source (tests). */
   now?: () => number;
-  /** JSON file to persist bookings and admin-added flights; in-memory only when omitted. */
+  /** Where bookings and admin changes are kept (file or S3); in-memory only when omitted. */
+  storage?: Storage;
+  /** Shorthand for storage: new FileStorage(dataFile). */
   dataFile?: string;
 }
 
@@ -224,17 +225,18 @@ const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
 export class BookingService {
   private state: State;
   private readonly clock: () => number;
-  private readonly dataFile?: string;
+  private readonly storage?: Storage;
   private readonly seatCache = new Map<string, SeatInfo[]>();
   private readonly baselineCache = new Map<string, Set<string>>();
 
   constructor(options: ServiceOptions = {}) {
     this.clock = options.now ?? Date.now;
-    this.dataFile = options.dataFile;
-    this.state = this.load();
+    this.storage = options.storage ?? (options.dataFile ? new FileStorage(options.dataFile) : undefined);
+    const saved = this.storage?.load() as Partial<State> | undefined;
+    this.state = this.load(saved);
     this.state.bookings = this.state.bookings.filter((b) => b.segments.every((s) => this.findFlight(s.flightId)));
     // Create the data file at startup so it is visible before the first booking.
-    if (this.dataFile && !existsSync(this.dataFile)) this.save();
+    if (saved === undefined) this.save();
   }
 
   now(): number {
@@ -1321,9 +1323,8 @@ export class BookingService {
     }
   }
 
-  private load(): State {
-    if (!this.dataFile || !existsSync(this.dataFile)) return emptyState();
-    const raw = JSON.parse(readFileSync(this.dataFile, "utf8")) as Partial<State>;
+  private load(raw: Partial<State> | undefined): State {
+    if (!raw) return emptyState();
     return {
       ...emptyState(),
       ...raw,
@@ -1341,10 +1342,6 @@ export class BookingService {
   }
 
   private save() {
-    if (!this.dataFile) return;
-    mkdirSync(dirname(this.dataFile), { recursive: true });
-    const tmp = `${this.dataFile}.tmp`;
-    writeFileSync(tmp, JSON.stringify(this.state, null, 2));
-    renameSync(tmp, this.dataFile);
+    this.storage?.save(this.state);
   }
 }
