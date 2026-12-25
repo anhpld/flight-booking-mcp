@@ -5,6 +5,7 @@
 ### Changed
 
 - The Docker build installs packages from the public npm registry (was the VPBank npm proxy).
+- The Audience of all 7 tools is `internal` (staff), was `external`. Staff can call them, including with the Test button in Weaver Studio. Run Setup again on Weaver to apply it.
 
 ## 2026-12-24
 

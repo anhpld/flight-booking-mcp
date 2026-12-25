@@ -31,7 +31,7 @@ The same process also serves a web page and its API (`src/web.ts`, `src/admin.ts
 - The HTTP transport is hand-written. The registry client needs HTTP 200 for every JSON-RPC error, and the SDK transport answers 400, 404 or 406.
 - Sessions live in memory for 24 hours after their last use. After a restart the client gets `-32000` and calls `initialize` again.
 - Tool descriptions never contain today's date, because Setup stores them once. `list_airports` and `search_flights` return `today`, and `initialize` instructions carry it.
-- Audience is `external` for every tool. Bookings hold names, birth dates and document numbers, so they are not `anonymous`.
+- Audience is `internal` (staff) for every tool. Bookings hold names, birth dates and document numbers, so they are not `anonymous`.
 - `pnr`, and `flightId` in `create_booking`, declare no related tool. Otherwise Deep could make a booking to obtain a PNR, or book the first flight found without the customer choosing it.
 - A failed id lookup is `NOT_FOUND`. The web API keeps `FLIGHT_NOT_FOUND` and `BOOKING_NOT_FOUND`.
 - No code is retryable: there is no upstream that recovers by itself.

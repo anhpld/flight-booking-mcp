@@ -66,7 +66,7 @@ MCP theo chuẩn trong [`CONTRACT.md`](CONTRACT.md) để đăng ký được v�
 
 - `GET /register` (công khai, không cần session) trả về danh sách tool, schema và tài liệu từng tool.
 - `POST /mcp`: giao thức `2024-11-05`, bắt buộc `Mcp-Session-Id`. Session nằm trong RAM, hết hạn sau 24 giờ không dùng, mất khi restart (client gọi lại `initialize`). Mọi lỗi JSON-RPC trả HTTP `200`; riêng sai bearer token là `401`, sai method là `405`.
-- Mỗi tool có một file hướng dẫn cho agent trong [`registry_docs/`](registry_docs/). Mục `## Audience` ở đó quyết định ai được dùng tool: cả 7 tool đang để `external | none` (người dùng ngoài, không cần tài khoản kết nối). Muốn đổi thì sửa dòng này rồi chạy lại Setup trên Weaver.
+- Mỗi tool có một file hướng dẫn cho agent trong [`registry_docs/`](registry_docs/). Mục `## Audience` ở đó quyết định ai được dùng tool: cả 7 tool đang để `internal | none` (nhân viên, không cần tài khoản kết nối). Muốn đổi thì sửa dòng này rồi chạy lại Setup trên Weaver.
 - Tên tool nằm trong `contract/tools.json`, mã lỗi trong `contract/error-codes.json`. Server không khởi động nếu tên tool trong code, `contract/tools.json` và `registry_docs/` lệch nhau.
 - Chỉ chạy **một bản server**: session và dữ liệu nằm trong process. Lưu dữ liệu qua volume hoặc S3.
 

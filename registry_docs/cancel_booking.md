@@ -8,7 +8,7 @@ The MCP server decides this row. Weaver reads it on Setup and does not let an ad
 
 | Who | Token |
 |---|---|
-| external | none |
+| internal | none |
 
 This tool uses no connected account. Do not invent a token or pass a credential.
 

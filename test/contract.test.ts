@@ -150,7 +150,7 @@ describe("Weaver guides", () => {
       const guide = read(`registry_docs/${tool.name}.md`).replace(/\r\n/g, "\n");
       assert.deepEqual(rows(section(guide, "Parameters")).filter((n) => !/[.[]/.test(n)), Object.keys(tool.schema.shape), `${tool.name} parameters`);
       assert.deepEqual(rows(section(guide, "Success fields")).filter((n) => !/[.[]/.test(n)), ["success", ...tool.outputs, "paging", "total_page"], `${tool.name} outputs`);
-      assert.match(section(guide, "Audience"), /^\| external \| none \|$/m, tool.name);
+      assert.match(section(guide, "Audience"), /^\| internal \| none \|$/m, tool.name);
     }
   });
 
