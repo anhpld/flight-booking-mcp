@@ -1,7 +1,6 @@
 FROM node:22-alpine AS build
 WORKDIR /app
 COPY package*.json tsconfig.json ./
-RUN npm config set registry=https://registry.aws.platform.vpbank.dev/repository/npm-proxy/
 RUN npm ci
 COPY src ./src
 RUN npm run build && npm prune --omit=dev

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-25
+
+### Changed
+
+- The Docker build installs packages from the public npm registry (was the VPBank npm proxy).
+
 ## 2026-12-24
 
 ### Changed
