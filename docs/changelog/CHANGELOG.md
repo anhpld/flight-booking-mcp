@@ -7,6 +7,10 @@
 - The Docker build installs packages from the public npm registry (was the VPBank npm proxy).
 - The Audience of all 7 tools is `internal` (staff), was `external`. Staff can call them, including with the Test button in Weaver Studio. Run Setup again on Weaver to apply it.
 
+### Fixed
+
+- MCP tools accept top-level argument names in any letter case. Weaver sends them in lowercase (`departuredate`, `flightid`, `dryrun`), which failed with `-32602` or was silently ignored: `create_booking` with `dryrun: true` made a real booking. The published schemas are unchanged.
+
 ## 2026-12-24
 
 ### Changed

@@ -4,7 +4,8 @@ import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { createMcpServer } from "../src/server.js";
-import { makeService, type Json } from "./helpers.js";
+import { callTool } from "../src/tools/index.js";
+import { makeService, pickFlight, type Json } from "./helpers.js";
 
 async function connect() {
   const { service } = makeService();
@@ -20,7 +21,7 @@ async function connect() {
     if (body.success) assert.deepEqual([body.paging, body.total_page], [1, 1]);
     return { isError: res.isError === true, body };
   };
-  return { client, call };
+  return { client, call, service };
 }
 
 describe("MCP server", () => {
@@ -103,5 +104,68 @@ describe("MCP server", () => {
     await assert.rejects(call("search_flights", { origin: "HAN", destination: "SGN", departureDate: "12/01/2027" }), { code: -32602 });
     await assert.rejects(call("search_flights", { origin: "HAN", destination: "SGN" }), { code: -32602 });
     await assert.rejects(call("approve_booking"), { code: -32601 });
+  });
+});
+
+describe("Lowercased argument names (Weaver)", () => {
+  const lower = (args: Json) => Object.fromEntries(Object.entries(args).map(([key, value]) => [key.toLowerCase(), value]));
+  const trip = { origin: "HAN", destination: "SGN", departureDate: "2027-01-12", returnDate: "2027-01-15", sortBy: "price" };
+  const order = (flightId: string) => ({
+    segments: [{ flightId, fareCode: "STANDARD" }],
+    passengers: [{ type: "ADT", title: "MR", name: "Le An", dateOfBirth: "1990-01-01", document: { type: "NATIONAL_ID", number: "001090000123" } }],
+    contact: { phone: "0901234567" },
+  });
+
+  it("searches both ways, sorted by price", async () => {
+    const { call } = await connect();
+    const { body } = await call("search_flights", { origin: "HAN", destination: "SGN", departuredate: "2027-01-12", returndate: "2027-01-15", sortby: "price" });
+    for (const leg of [body.outbound, body.inbound]) {
+      const prices = leg.flights.map((f: Json) => Math.min(...f.fares.map((x: Json) => x.pricePerAdult)));
+      assert.ok(prices.length > 1);
+      assert.deepEqual(prices, [...prices].sort((a, b) => a - b));
+    }
+    assert.deepEqual(body, (await call("search_flights", trip)).body, "same result as the documented names");
+    const limit = body.outbound.flights[0].fares[0].pricePerAdult;
+    const capped = { ...trip, maxPricePerAdult: limit };
+    const cheap = (await call("search_flights", lower(capped))).body;
+    assert.deepEqual(cheap, (await call("search_flights", capped)).body);
+    assert.ok(cheap.outbound.count < body.outbound.count);
+  });
+
+  it("finds a flight and its seat map", async () => {
+    const { call, service } = await connect();
+    const { flightId } = pickFlight(service, "HAN", "SGN", "2027-01-12");
+    for (const tool of ["get_flight", "get_seat_map"]) {
+      const { body } = await call(tool, { flightid: flightId });
+      assert.equal(body.flightId, flightId);
+      assert.deepEqual(body, (await call(tool, { flightId })).body);
+    }
+  });
+
+  it("does not book on dryrun, and replays idempotencykey", async () => {
+    const { call, service } = await connect();
+    const input = order(pickFlight(service, "HAN", "SGN", "2027-01-12").flightId);
+    const count = () => (service.adminListBookings({}) as Json).total;
+    const preview = await call("create_booking", { ...input, dryrun: true });
+    assert.deepEqual([preview.body.dryRun, preview.body.pnr, count()], [true, undefined, 0]);
+
+    const booking = await call("create_booking", { ...input, idempotencykey: "chat-1" });
+    const replay = await call("create_booking", { ...input, idempotencykey: "chat-1" });
+    assert.match(booking.body.pnr, /^[A-Z0-9]{6}$/);
+    assert.deepEqual([replay.body.pnr, replay.body.idempotentReplay, count()], [booking.body.pnr, true, 1]);
+    assert.equal((await call("create_booking", { ...input, idempotencyKey: "chat-1" })).body.pnr, booking.body.pnr, "same key under either name");
+  });
+
+  it("prefers the documented name, and leaves other input alone", async () => {
+    const { call, service } = await connect();
+    const { flightId } = pickFlight(service, "HAN", "SGN", "2027-01-12");
+    for (const args of [{ flightId, flightid: "VN999-HAN-SGN-20270112" }, { flightid: "VN999-HAN-SGN-20270112", flightId }]) {
+      assert.equal((await call("get_flight", args)).body.flightId, flightId);
+    }
+    assert.equal((await call("get_flight", { flightId, unknown: 1 })).body.flightId, flightId, "unknown names are ignored");
+    await assert.rejects(call("get_flight", { flight_id: flightId }), { code: -32602 });
+    const nested = { ...order(flightId), segments: [{ flightid: flightId, fareCode: "STANDARD" }], dryRun: true };
+    await assert.rejects(call("create_booking", nested), { code: -32602 }, "nested names are not changed");
+    for (const args of ["x", [flightId], 5]) assert.throws(() => callTool(service, "get_flight", args), { code: -32602 });
   });
 });

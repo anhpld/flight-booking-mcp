@@ -176,6 +176,21 @@ export const TOOLS: ToolDefinition[] = [
 const text = (body: unknown, isError: boolean): ToolResult => ({ content: [{ type: "text", text: JSON.stringify(body) }], isError });
 
 /**
+ * Weaver sends top-level argument names in lowercase (departureDate -> departuredate). Restores the schema's names,
+ * otherwise zod drops them: a lost dryRun would book for real. A name that is already right wins; nested keys are untouched.
+ */
+function restoreNames(schema: z.ZodObject, args: unknown): unknown {
+  if (typeof args !== "object" || args === null || Array.isArray(args)) return args;
+  const names = new Map(Object.keys(schema.shape).map((n) => [n.toLowerCase(), n]));
+  const restored: Record<string, unknown> = { ...args };
+  for (const [key, value] of Object.entries(args)) {
+    const name = names.get(key.toLowerCase());
+    if (name !== undefined && !Object.hasOwn(restored, name)) restored[name] = value;
+  }
+  return restored;
+}
+
+/**
  * Runs a tool. Unknown tool, bad arguments and bugs throw RpcError; a BookingError becomes the failure envelope.
  * Every result contains lists, so every success carries paging and total_page. All lists fit on one page.
  */
@@ -183,7 +198,7 @@ export function callTool(service: BookingService, toolName: unknown, args: unkno
   if (typeof toolName !== "string") throw new RpcError(RPC.INVALID_PARAMS, "Invalid params: name must be a string");
   const tool = TOOLS.find((t) => t.name === toolName);
   if (!tool) throw new RpcError(RPC.NOT_FOUND, `Unknown tool: ${toolName}`);
-  const parsed = tool.schema.safeParse(args ?? {});
+  const parsed = tool.schema.safeParse(restoreNames(tool.schema, args ?? {}));
   if (!parsed.success) {
     const issues = parsed.error.issues.slice(0, 5).map((i) => `${i.path.join(".") || "arguments"}: ${i.message}`);
     throw new RpcError(RPC.INVALID_PARAMS, `Invalid params: ${issues.join("; ")}`);
