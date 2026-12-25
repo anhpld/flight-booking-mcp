@@ -4,7 +4,7 @@ import { createApp } from "./app.js";
 import { adminEnabled, flushOnExit, serviceFromEnv } from "./config.js";
 
 const host = process.env.HOST ?? "127.0.0.1";
-const port = Number(process.env.PORT ?? 3000);
+const port = Number(process.env.PORT ?? 8000);
 const mcpToken = process.env.MCP_AUTH_TOKEN || undefined;
 const adminPassword = process.env.ADMIN_PASSWORD || undefined;
 const admin = adminEnabled();

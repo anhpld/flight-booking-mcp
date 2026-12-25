@@ -1,0 +1,17 @@
+# Changelog
+
+## 2026-12-24
+
+### Changed
+
+- MCP tools follow the Weaver contract (tool contract version 4.0.0).
+  - Default port 8000 (was 3000). The image runs as uid 1000 (was root).
+  - `/mcp` needs `initialize` first, then `Mcp-Session-Id`. JSON-RPC errors are HTTP 200.
+  - Success has `success`, `paging` and `total_page`. Failure is `{success: false, error: {error_code, error_message, retryable, original_provider_error}}`.
+  - `FLIGHT_NOT_FOUND` and `BOOKING_NOT_FOUND` are `NOT_FOUND` on MCP. Bad arguments are JSON-RPC `-32602`.
+  - `list_airports` with no match returns `UNKNOWN_AIRPORT`. `airline` in `search_flights` accepts `VN`, `QH`, `VJ` only.
+  - Today's date moved from the `search_flights` description to the results.
+
+### Added
+
+- `GET /register`, `contract/`, `registry_docs/`, `docs/`, `scripts/check_contract.py`.

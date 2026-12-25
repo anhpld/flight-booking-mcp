@@ -1,0 +1,28 @@
+{
+  "codes": [
+    { "error_code": "NOT_FOUND", "retryable": false, "when": "No flight with this flightId, or no booking with this PNR and passenger name" },
+    { "error_code": "UNKNOWN_AIRPORT", "retryable": false, "when": "The text matches no airport, or more than one" },
+    { "error_code": "INVALID_ROUTE", "retryable": false, "when": "Origin and destination are the same airport" },
+    { "error_code": "INVALID_DATE", "retryable": false, "when": "Not a calendar date, or the return is before the departure" },
+    { "error_code": "DATE_IN_PAST", "retryable": false, "when": "Travel date before today (Vietnam time)" },
+    { "error_code": "DATE_TOO_FAR", "retryable": false, "when": "Travel date more than 365 days ahead" },
+    { "error_code": "INVALID_PASSENGERS", "retryable": false, "when": "Passenger mix or passenger data breaks a booking rule" },
+    { "error_code": "INVALID_ITINERARY", "retryable": false, "when": "Same flight twice, or segments not in travel order with 60 minutes between them" },
+    { "error_code": "FLIGHT_NOT_BOOKABLE", "retryable": false, "when": "Less than 45 minutes before departure" },
+    { "error_code": "FARE_NOT_AVAILABLE", "retryable": false, "when": "The flight does not sell this fare" },
+    { "error_code": "SOLD_OUT", "retryable": false, "when": "Not enough seats left in this fare" },
+    { "error_code": "INVALID_NAME", "retryable": false, "when": "Passenger name has characters a ticket cannot carry" },
+    { "error_code": "INVALID_TITLE", "retryable": false, "when": "Title does not fit the passenger type" },
+    { "error_code": "PASSENGER_TYPE_MISMATCH", "retryable": false, "when": "Passenger type does not match the age on the first departure date" },
+    { "error_code": "DOCUMENT_REQUIRED", "retryable": false, "when": "No document number, or no passport on an international flight" },
+    { "error_code": "INVALID_DOCUMENT", "retryable": false, "when": "Document number has the wrong format" },
+    { "error_code": "PASSPORT_EXPIRES_TOO_SOON", "retryable": false, "when": "Passport valid for less than 6 months after the last departure" },
+    { "error_code": "INVALID_CONTACT", "retryable": false, "when": "Contact phone or email has the wrong format" },
+    { "error_code": "INVALID_SEAT", "retryable": false, "when": "Seat does not exist, or more seats than segments" },
+    { "error_code": "SEAT_TAKEN", "retryable": false, "when": "Seat is occupied, blocked or asked for twice" },
+    { "error_code": "WRONG_CABIN", "retryable": false, "when": "Seat is in another cabin than the fare" },
+    { "error_code": "SEAT_RESTRICTED", "retryable": false, "when": "Child in an extra-legroom row" },
+    { "error_code": "INFANT_NO_SEAT", "retryable": false, "when": "Seat asked for an infant" },
+    { "error_code": "ALREADY_CANCELLED", "retryable": false, "when": "The booking is already cancelled" }
+  ]
+}

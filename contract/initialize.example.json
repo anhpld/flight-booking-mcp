@@ -1,0 +1,26 @@
+{
+  "request": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "method": "initialize",
+    "params": {
+      "protocolVersion": "2024-11-05",
+      "capabilities": {},
+      "clientInfo": { "name": "datumbridge-mcp", "version": "1.0.0" }
+    }
+  },
+  "response_headers": {
+    "Content-Type": "application/json",
+    "Mcp-Session-Id": "opaque-session-id"
+  },
+  "response_body": {
+    "jsonrpc": "2.0",
+    "id": 1,
+    "result": {
+      "protocolVersion": "2024-11-05",
+      "capabilities": { "tools": {} },
+      "serverInfo": { "name": "flight_booking", "version": "4.0.0" },
+      "instructions": "Mock flight booking system ..."
+    }
+  }
+}

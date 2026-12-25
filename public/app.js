@@ -965,7 +965,7 @@ async function viewAdminSystem() {
       <div class="card">
         <h2 class="h2">Kết nối MCP</h2>
         <p>Endpoint: <span class="font-mono">${esc(location.origin)}/mcp</span></p>
-        <p class="muted">Streamable HTTP (stateless), POST. Header <span class="font-mono">Authorization: Bearer &lt;MCP_AUTH_TOKEN&gt;</span> nếu server có đặt token.</p>
+        <p class="muted">Streamable HTTP, POST; <span class="font-mono">initialize</span> trả header <span class="font-mono">Mcp-Session-Id</span> để gửi kèm các lần gọi sau. Header <span class="font-mono">Authorization: Bearer &lt;MCP_AUTH_TOKEN&gt;</span> nếu server có đặt token.</p>
         <p class="mt-2">Tài liệu API khách hàng: <a href="docs/" target="_blank">${esc(location.origin)}/docs</a></p>
       </div>
       <div class="card">

@@ -36,6 +36,12 @@ describe("HTTP app (MCP + web API + admin API)", () => {
     return { status: res.status, body: (await res.json()) as Json };
   };
 
+  it("serves the health check without credentials", async () => {
+    const res = await fetch(`${base}/health`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: "ok" });
+  });
+
   it("serves the page publicly and protects /admin/api and /mcp", async () => {
     const page = await fetch(`${base}/`);
     assert.equal(page.status, 200);
@@ -96,14 +102,17 @@ describe("HTTP app (MCP + web API + admin API)", () => {
   });
 
   it("serves MCP with the bearer token", async () => {
-    const res = await fetch(`${base}/mcp`, {
-      method: "POST",
-      headers: { Authorization: "Bearer tok", "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-    });
+    const mcp = (method: string, headers: Record<string, string> = {}) =>
+      fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: { Authorization: "Bearer tok", "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method }),
+      });
+    const session = (await mcp("initialize")).headers.get("mcp-session-id")!;
+    const res = await mcp("tools/list", { "Mcp-Session-Id": session });
     assert.equal(res.status, 200);
-    const json = (await res.json()) as Json;
-    assert.equal(json.result.tools.length, 7);
+    assert.equal(((await res.json()) as Json).result.tools.length, 7);
+    assert.equal((await fetch(`${base}/register`)).status, 200, "the install card is public");
   });
 
   it("lets the admin add flights and manage bookings", async () => {

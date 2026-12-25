@@ -3,3 +3,7 @@ dist
 data
 .git
 .env
+ai-training
+weaver-mcp-template*
+test
+docs

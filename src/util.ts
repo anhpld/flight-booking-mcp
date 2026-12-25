@@ -2,7 +2,7 @@ export const MINUTE = 60_000;
 export const HOUR = 60 * MINUTE;
 export const DAY = 24 * HOUR;
 
-/** Error returned to MCP callers as `{ error: { code, message, details } }`. */
+/** A business rule failed. The web API returns `{ error: { code, message, details } }`; MCP uses the envelope in errors/. */
 export class BookingError extends Error {
   constructor(
     public readonly code: string,

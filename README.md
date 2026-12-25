@@ -10,19 +10,20 @@ Hãng bay: **Vietnam Airlines** (VN), **Bamboo Airways** (QH), **Vietjet Air** (
 ```bash
 npm install
 npm run build
-npm start                 # HTTP: trang web ở http://127.0.0.1:3000/, MCP ở /mcp
+npm start                 # HTTP: trang web ở http://127.0.0.1:8000/, MCP ở /mcp
 npm run start:stdio       # stdio (Claude Desktop, Cursor, MCP Inspector…), không có trang web
 npm run dev               # HTTP, tự reload khi sửa code
-npm test                  # test nghiệp vụ, gọi thật qua MCP client, API khách và quản trị qua HTTP
+npm test                  # test nghiệp vụ, gọi thật qua MCP client, chuẩn Weaver, API khách và quản trị qua HTTP
+python3 scripts/check_contract.py --publish   # kiểm tra chuẩn Weaver trước khi đăng ký (Windows: py -3)
 ```
 
 Biến môi trường (chạy local có thể ghi vào file `.env` ở thư mục dự án: `cp .env.example .env` rồi điền; biến môi trường thật được ưu tiên hơn file, dòng để trống thì dùng mặc định; `.env` không được commit. Khi deploy thì đặt biến trong phần cấu hình của nền tảng):
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
-| `PORT` | `3000` | Cổng HTTP |
+| `PORT` | `8000` | Cổng HTTP (Weaver gọi cổng 8000) |
 | `HOST` | `127.0.0.1` | Đặt `0.0.0.0` để máy khác gọi được |
-| `MCP_AUTH_TOKEN` | (trống) | Nếu đặt, mọi request `/mcp` phải có `Authorization: Bearer <token>` |
+| `MCP_AUTH_TOKEN` | (trống) | Nếu đặt, mọi request `/mcp` phải có `Authorization: Bearer <token>`. **Để trống khi chạy với Weaver** (Weaver không gửi token này) |
 | `ADMIN_PASSWORD` | (trống) | Nếu đặt, API quản trị `/admin/api` yêu cầu đăng nhập (trình duyệt tự hỏi khi mở chế độ Admin): user `admin` + mật khẩu này. **Nên đặt khi `HOST=0.0.0.0`** |
 | `ENABLE_ADMIN` | `true` | `false` để tắt API quản trị và ẩn chế độ Admin |
 | `DATA_FILE` | `data/state.json` | File JSON lưu đặt chỗ và chuyến bay admin thêm (mặc định nằm trong thư mục dự án, dù chạy từ đâu). `memory` = chỉ lưu RAM, restart là mất. Bỏ qua khi có `S3_BUCKET` |
@@ -34,9 +35,17 @@ Docker:
 
 ```bash
 docker build -t flight-booking-mcp .
-docker run -p 3000:3000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -v $PWD/data:/app/data flight-booking-mcp
+docker run -p 8000:8000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -v $PWD/data:/app/data flight-booking-mcp
 # hoặc lưu trên S3:
-docker run -p 3000:3000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -e S3_BUCKET=my-bucket -e AWS_REGION=ap-southeast-1   -e AWS_ACCESS_KEY_ID=... -e AWS_SECRET_ACCESS_KEY=... flight-booking-mcp
+docker run -p 8000:8000 -e MCP_AUTH_TOKEN=secret -e ADMIN_PASSWORD=matkhau -e S3_BUCKET=my-bucket -e AWS_REGION=ap-southeast-1   -e AWS_ACCESS_KEY_ID=... -e AWS_SECRET_ACCESS_KEY=... flight-booking-mcp
+```
+
+Container chạy bằng user `node` (uid 1000), không phải root: thư mục mount vào `/app/data` phải cho uid này ghi (Linux: `sudo chown 1000 data`).
+
+`GET /health` trả về HTTP `200` với `{"status":"ok"}` khi máy chủ HTTP phản hồi. Endpoint không yêu cầu token và chỉ kiểm tra máy chủ HTTP. Docker tự gọi endpoint này qua cổng `PORT` bên trong container để cập nhật trạng thái health.
+
+```bash
+curl -fsS http://127.0.0.1:8000/health
 ```
 
 Kết nối từ client MCP (stdio):
@@ -49,7 +58,19 @@ Kết nối từ client MCP (stdio):
 }
 ```
 
-Qua HTTP: URL `http://<host>:3000/mcp`, kèm header `Authorization: Bearer <token>` nếu có đặt token.
+Qua HTTP: URL `http://<host>:8000/mcp`, kèm header `Authorization: Bearer <token>` nếu có đặt token. Client gọi `initialize` trước, rồi gửi lại header `Mcp-Session-Id` nhận được ở mọi request sau (client MCP chuẩn tự làm việc này).
+
+## Chuẩn Weaver
+
+MCP theo chuẩn trong [`CONTRACT.md`](CONTRACT.md) để đăng ký được vào Weaver:
+
+- `GET /register` (công khai, không cần session) trả về danh sách tool, schema và tài liệu từng tool.
+- `POST /mcp`: giao thức `2024-11-05`, bắt buộc `Mcp-Session-Id`. Session nằm trong RAM, hết hạn sau 24 giờ không dùng, mất khi restart (client gọi lại `initialize`). Mọi lỗi JSON-RPC trả HTTP `200`; riêng sai bearer token là `401`, sai method là `405`.
+- Mỗi tool có một file hướng dẫn cho agent trong [`registry_docs/`](registry_docs/). Mục `## Audience` ở đó quyết định ai được dùng tool: cả 7 tool đang để `external | none` (người dùng ngoài, không cần tài khoản kết nối). Muốn đổi thì sửa dòng này rồi chạy lại Setup trên Weaver.
+- Tên tool nằm trong `contract/tools.json`, mã lỗi trong `contract/error-codes.json`. Server không khởi động nếu tên tool trong code, `contract/tools.json` và `registry_docs/` lệch nhau.
+- Chỉ chạy **một bản server**: session và dữ liệu nằm trong process. Lưu dữ liệu qua volume hoặc S3.
+
+Tài liệu thiết kế: [`design.md`](design.md) và [`docs/`](docs/). Các thay đổi không tương thích với client cũ: [`docs/changelog/CHANGELOG.md`](docs/changelog/CHANGELOG.md).
 
 ## Trang web (`/`)
 
@@ -65,7 +86,7 @@ HTML + JS thuần (`public/`), style bằng **Tailwind CSS** nạp qua CDN (`@ta
 - **Đặt chỗ**: tìm theo mã, email, SĐT, tên; lọc trạng thái, chuyến; xem chi tiết; **huỷ** (hoàn theo điều kiện vé). Cột "Kênh": Web hoặc Trợ lý AI (MCP).
 - **Hệ thống**: thông tin kết nối MCP, xoá toàn bộ dữ liệu, bảng hãng bay và loại vé.
 
-API khách hàng (không cần đăng nhập). **Tài liệu đầy đủ** (tham số, kiểu dữ liệu, ví dụ request/response, mã lỗi): mở **`/docs`**, ví dụ http://localhost:3000/docs. Nguồn là file OpenAPI 3.1 [`public/openapi.yaml`](public/openapi.yaml), tải ở `/openapi.yaml` để nhập vào Postman/Insomnia hoặc sinh code client.
+API khách hàng (không cần đăng nhập). **Tài liệu đầy đủ** (tham số, kiểu dữ liệu, ví dụ request/response, mã lỗi): mở **`/docs`**, ví dụ http://localhost:8000/docs. Nguồn là file OpenAPI 3.1 [`public/openapi.yaml`](public/openapi.yaml), tải ở `/openapi.yaml` để nhập vào Postman/Insomnia hoặc sinh code client.
 
 | Method | Đường dẫn | Việc |
 |---|---|---|
@@ -100,16 +121,21 @@ MCP chỉ phục vụ khách: **đặt vé, tra cứu, huỷ vé** (7 tool). Kh�
 
 | Tool | Việc |
 |---|---|
-| `list_airports` | Danh sách sân bay, tìm theo mã/tên/thành phố (có dấu hoặc không) |
-| `search_flights` | Tìm chuyến một chiều hoặc khứ hồi (`returnDate`), lọc hãng/khoang/giá, sắp xếp. Mỗi chuyến có giá và hành lý của 3 hạng vé |
+| `list_airports` | Danh sách sân bay, tìm theo mã/tên/thành phố (có dấu hoặc không), kèm ngày hôm nay ở Việt Nam. Không khớp sân bay nào thì trả lỗi `UNKNOWN_AIRPORT` |
+| `search_flights` | Tìm chuyến một chiều hoặc khứ hồi (`returnDate`), lọc hãng (`VN`, `QH`, `VJ`)/khoang/giá, sắp xếp. Mỗi chuyến có giá và hành lý của 3 hạng vé |
 | `get_flight` | Chi tiết chuyến, ghế trống từng khoang, giá các hạng vé theo số khách, **giá gói hành lý thêm** |
 | `get_seat_map` | Sơ đồ ghế: ghế trống/đã có người, phí ghế theo hạng vé |
 | `create_booking` | Đặt vé (một chiều, khứ hồi hoặc nối chặng). **`dryRun: true`** = kiểm tra hết thông tin và trả về tổng tiền chính xác mà chưa đặt; khách đồng ý thì gọi lại không có `dryRun` để xác nhận + xuất vé ngay |
 | `get_booking` | Xem đặt chỗ (mã đặt chỗ + họ tên đầy đủ của một hành khách) |
 | `cancel_booking` | Huỷ (sau khi khách xác nhận), tính tiền hoàn theo điều kiện vé |
 
-Server gửi kèm `instructions` hướng dẫn agent hỏi khách theo đúng trình tự đặt vé thật. Kết quả luôn là JSON (dạng text). Khi lỗi nghiệp vụ: `isError: true` và `{ "error": { "code", "message", "details"? } }`, ví dụ `SOLD_OUT`, `SEAT_TAKEN`, `PASSENGER_TYPE_MISMATCH`, `INVALID_TITLE`, `DOCUMENT_REQUIRED`.
-Khi sai kiểu tham số (thiếu field, sai định dạng ngày), chính SDK MCP trả về lỗi text `MCP error -32602: Input validation error…`.
+Server gửi kèm `instructions` hướng dẫn agent hỏi khách theo đúng trình tự đặt vé thật. Kết quả luôn là JSON (dạng text):
+
+- Thành công: `{ "success": true, ..., "paging": 1, "total_page": 1 }`. `list_airports` và `search_flights` có thêm `today` (ngày hôm nay ở Việt Nam) để agent hiểu "ngày mai", "thứ sáu tới".
+- Lỗi nghiệp vụ: `isError: true` và `{ "success": false, "error": { "error_code", "error_message", "retryable", "original_provider_error" }, "details"? }`, ví dụ `SOLD_OUT`, `SEAT_TAKEN`, `PASSENGER_TYPE_MISMATCH`, `INVALID_TITLE`, `DOCUMENT_REQUIRED`. Không tìm thấy chuyến bay hoặc đặt chỗ đều là `NOT_FOUND`.
+- Sai tham số (thiếu field, sai định dạng ngày): lỗi JSON-RPC `-32602`. Sai tên tool: `-32601`. Tool không chạy.
+
+API web `/api` và `/admin/api` giữ nguyên định dạng lỗi cũ (`{ "error": { "code", "message", "details"? } }`).
 
 Giờ bay là giờ địa phương của sân bay, có múi giờ (`2027-01-12T08:15:00+07:00`). Các mốc như `createdAt` là UTC.
 
@@ -160,14 +186,21 @@ src/data.ts      dữ liệu tham chiếu: sân bay, hãng, loại vé, máy bay
 src/flights.ts   sinh lịch bay tất định + dựng chuyến admin thêm
 src/service.ts   nghiệp vụ: tìm, giá, ghế, đặt chỗ, hành lý, huỷ, chuyến admin, lưu file
 src/schemas.ts   zod schema dùng chung (input đặt vé) cho MCP và API khách
-src/server.ts    khai báo tool MCP (mô tả + instructions cho agent)
+src/tools/       khai báo 7 tool MCP (mô tả, schema, gọi nghiệp vụ, đóng gói kết quả)
+src/bind/        ghép tool với contract/tools.json và registry_docs/, kiểm tra khớp khi khởi động
+src/errors/      mã lỗi và khung lỗi theo chuẩn Weaver
+src/transport/   MCP qua HTTP: /register, /mcp, session
+src/server.ts    MCP qua SDK cho stdio + instructions cho agent
 src/web.ts       API khách /api (tìm, sơ đồ ghế, đặt vé, tra cứu)
 src/admin.ts     API quản trị /admin/api, Basic auth
-src/app.ts       ghép Express: trang web /, /api, /admin/api, /mcp (Streamable HTTP, bearer token), /health
+src/app.ts       ghép Express: trang web /, /api, /admin/api, /register, /mcp, /health
 src/http.ts      đọc biến môi trường, chạy app.ts
 src/stdio.ts     MCP qua stdio
 public/          trang web (index.html + app.js, Tailwind CDN), openapi.yaml + docs/ (tài liệu API khách hàng)
+contract/        tên tool, mã lỗi, ví dụ request theo chuẩn Weaver
+registry_docs/   hướng dẫn từng tool cho agent
+scripts/         kiểm tra chuẩn Weaver
 test/            node:test qua tsx
 ```
 
-Muốn thêm sân bay/hãng/loại vé: sửa `src/data.ts`. Muốn thêm tool: thêm hàm trong `BookingService` rồi `registerTool` trong `src/server.ts`.
+Muốn thêm sân bay/hãng/loại vé: sửa `src/data.ts`. Muốn thêm tool: thêm hàm trong `BookingService`, khai báo trong `TOOLS` ở `src/tools/index.ts`, thêm tên vào `contract/tools.json`, mã lỗi mới vào `contract/error-codes.json`, viết `registry_docs/<tool>.md` theo `registry_docs/_template.md`, rồi chạy `npm test` và `check_contract.py --publish`.

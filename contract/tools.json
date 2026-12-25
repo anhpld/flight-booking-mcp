@@ -1,0 +1,20 @@
+{
+  "server_id": "flight_booking",
+  "display_name": "Flight Booking MCP",
+  "description": "Mock flight booking: search flights, view seats, book, look up and cancel bookings on Vietnam Airlines, Bamboo Airways and Vietjet Air (fake data, prices in VND).",
+  "listen_port": 8000,
+  "health_path": "/health",
+  "mcp_path": "/mcp",
+  "protocol_version": "2024-11-05",
+  "class": "tool-server",
+  "dockerfile_path": "./Dockerfile",
+  "tools": [
+    "list_airports",
+    "search_flights",
+    "get_flight",
+    "get_seat_map",
+    "create_booking",
+    "get_booking",
+    "cancel_booking"
+  ]
+}

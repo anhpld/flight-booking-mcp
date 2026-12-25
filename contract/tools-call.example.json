@@ -1,0 +1,53 @@
+{
+  "success": {
+    "request_headers": { "Mcp-Session-Id": "opaque-session-id" },
+    "request": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "method": "tools/call",
+      "params": { "name": "list_airports", "arguments": { "query": "tokyo" } }
+    },
+    "response_body": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"success\":true,\"today\":\"2026-12-24\",\"count\":1,\"airports\":[{\"code\":\"NRT\",\"city\":\"Tokyo\"}],\"paging\":1,\"total_page\":1}"
+          }
+        ],
+        "isError": false
+      }
+    }
+  },
+  "handler_error": {
+    "response_body": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "result": {
+        "content": [
+          {
+            "type": "text",
+            "text": "{\"success\":false,\"error\":{\"error_code\":\"UNKNOWN_AIRPORT\",\"error_message\":\"No airport served matches \\\"zzz\\\". Call list_airports without query to see all.\",\"retryable\":false,\"original_provider_error\":null}}"
+          }
+        ],
+        "isError": true
+      }
+    }
+  },
+  "missing_required": {
+    "response_body": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "error": { "code": -32602, "message": "Invalid params: departureDate: Invalid input: expected string, received undefined" }
+    }
+  },
+  "unknown_tool": {
+    "response_body": {
+      "jsonrpc": "2.0",
+      "id": 3,
+      "error": { "code": -32601, "message": "Unknown tool: list_items" }
+    }
+  }
+}

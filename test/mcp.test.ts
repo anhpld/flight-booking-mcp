@@ -1,3 +1,4 @@
+// The MCP tools through the SDK server (stdio path): behavior, envelope and JSON-RPC errors.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -14,13 +15,9 @@ async function connect() {
   await client.connect(clientSide);
   const call = async (name: string, args: Record<string, unknown> = {}) => {
     const res = await client.callTool({ name, arguments: args });
-    const text = (res.content as { type: string; text: string }[])[0].text;
-    let body: Json;
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = text; // SDK schema validation errors are plain text
-    }
+    const body: Json = JSON.parse((res.content as { type: string; text: string }[])[0].text);
+    assert.equal(res.isError === true, !body.success, "isError only when success is false");
+    if (body.success) assert.deepEqual([body.paging, body.total_page], [1, 1]);
     return { isError: res.isError === true, body };
   };
   return { client, call };
@@ -31,19 +28,21 @@ describe("MCP server", () => {
     const { client } = await connect();
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
     assert.deepEqual(names, ["cancel_booking", "create_booking", "get_booking", "get_flight", "get_seat_map", "list_airports", "search_flights"]);
-    assert.match(client.getInstructions() ?? "", /Vietnam Airlines/);
+    assert.match(client.getInstructions() ?? "", /Vietnam Airlines.*Today is 2026-12-17/);
   });
 
   it("books with passenger details and baggage through tool calls", async () => {
     const { call } = await connect();
     const airports = await call("list_airports", { query: "phu quoc" });
+    assert.equal(airports.body.today, "2026-12-17");
     assert.equal(airports.body.airports[0].code, "PQC");
     assert.ok(airports.body.airports[0].directDestinations.includes("SGN"));
 
     const search = await call("search_flights", { origin: "SGN", destination: "PQC", departureDate: "2027-01-12", adults: 2, sortBy: "price" });
     assert.equal(search.isError, false);
+    assert.equal(search.body.today, "2026-12-17");
     const flight = search.body.outbound.flights.find((f: Json) => f.fares.some((x: Json) => x.fareCode === "STANDARD"));
-    assert.equal(flight.priceBreakdown, undefined, "search results are compact for the agent");
+    assert.equal(flight.fares[0].priceBreakdown, undefined, "search results are compact for the agent");
     const details = await call("get_flight", { flightId: flight.flightId, adults: 2 });
     assert.equal(details.body.extraBaggagePackages.prices["10kg"], 150_000);
 
@@ -66,8 +65,7 @@ describe("MCP server", () => {
     const after = await call("get_flight", { flightId: flight.flightId, adults: 2 });
     assert.deepEqual(after.body.cabins, details.body.cabins, "dry run takes no seats");
 
-    const missingDoc = await call("create_booking", { ...input, dryRun: true, passengers: [{ ...input.passengers[0], document: undefined }] });
-    assert.equal(missingDoc.isError, true);
+    await assert.rejects(call("create_booking", { ...input, dryRun: true, passengers: [{ ...input.passengers[0], document: undefined }] }), { code: -32602 });
 
     const booking = await call("create_booking", { ...input, idempotencyKey: "chat-1" });
     assert.equal(booking.isError, false, JSON.stringify(booking.body));
@@ -75,6 +73,8 @@ describe("MCP server", () => {
     assert.equal(booking.body.channel, "MCP");
     assert.ok(booking.body.passengers.every((p: Json) => p.ticketNumber));
     assert.equal(booking.body.price.total, preview.body.price.total);
+    const replay = await call("create_booking", { ...input, idempotencyKey: "chat-1" });
+    assert.deepEqual([replay.body.pnr, replay.body.idempotentReplay], [booking.body.pnr, true]);
 
     const fetched = await call("get_booking", { pnr: booking.body.pnr, name: "le binh" });
     assert.equal(fetched.body.passengers[1].document.number, "001091000123");
@@ -82,15 +82,26 @@ describe("MCP server", () => {
     const cancelled = await call("cancel_booking", { pnr: booking.body.pnr, name: "Le An" });
     assert.equal(cancelled.body.status, "CANCELLED");
     assert.ok(cancelled.body.refund.amount > 0);
+    const again = await call("cancel_booking", { pnr: booking.body.pnr, name: "Le An" });
+    assert.equal(again.body.error.error_code, "ALREADY_CANCELLED");
   });
 
-  it("returns structured errors", async () => {
+  it("returns the failure envelope for business errors and JSON-RPC errors for bad calls", async () => {
     const { call } = await connect();
-    const res = await call("get_booking", { pnr: "ZZZZZZ", name: "Nobody" });
-    assert.equal(res.isError, true);
-    assert.equal(res.body.error.code, "BOOKING_NOT_FOUND");
-    const bad = await call("search_flights", { origin: "HAN", destination: "SGN", departureDate: "12/01/2027" });
-    assert.equal(bad.isError, true);
-    assert.match(bad.body, /-32602/);
+    const missing = await call("get_booking", { pnr: "ZZZZZZ", name: "Nobody" });
+    assert.equal(missing.isError, true);
+    const { error_message, ...error } = missing.body.error;
+    assert.deepEqual(error, { error_code: "NOT_FOUND", retryable: false, original_provider_error: null });
+    assert.match(error_message, /ZZZZZZ/);
+    assert.equal((await call("get_flight", { flightId: "VN999-HAN-SGN-20270112" })).body.error.error_code, "NOT_FOUND");
+
+    const vague = await call("search_flights", { origin: "ha", destination: "SGN", departureDate: "2027-01-12" });
+    assert.equal(vague.body.error.error_code, "UNKNOWN_AIRPORT");
+    assert.ok(vague.body.details.candidates.length > 1);
+    assert.equal((await call("list_airports", { query: "zzz" })).body.error.error_code, "UNKNOWN_AIRPORT");
+
+    await assert.rejects(call("search_flights", { origin: "HAN", destination: "SGN", departureDate: "12/01/2027" }), { code: -32602 });
+    await assert.rejects(call("search_flights", { origin: "HAN", destination: "SGN" }), { code: -32602 });
+    await assert.rejects(call("approve_booking"), { code: -32601 });
   });
 });

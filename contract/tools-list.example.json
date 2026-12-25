@@ -1,0 +1,30 @@
+{
+  "request_headers": { "Mcp-Session-Id": "opaque-session-id" },
+  "request": { "jsonrpc": "2.0", "id": 2, "method": "tools/list" },
+  "response_body": {
+    "jsonrpc": "2.0",
+    "id": 2,
+    "result": {
+      "tools": [
+        {
+          "name": "get_seat_map",
+          "description": "Seat map of a flight per cabin: ...\nCapabilities: flight_booking.get_seat_map\nOutputs: success, flightId, flightNumber, aircraft, currency, legend, cabins, paging, total_page",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "flightId": {
+                "type": "string",
+                "description": "Flight id from search_flights, e.g. VN214-HAN-SGN-20270112",
+                "x-datumbridge-related-tool": "search_flights",
+                "x-datumbridge-output-field": "outbound.flights[0].flightId"
+              }
+            },
+            "required": ["flightId"],
+            "x-datumbridge-capabilities": ["flight_booking.get_seat_map"],
+            "x-datumbridge-docs": "Contents of registry_docs/get_seat_map.md"
+          }
+        }
+      ]
+    }
+  }
+}
