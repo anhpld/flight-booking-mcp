@@ -22,7 +22,7 @@ This tool uses no connected account. Do not invent a token or pass a credential.
 - `flightId` and `fareCode` are the customer's own choice. Do not take the first search result for them.
 - Give the real call a new `idempotencyKey`. If you do not get an answer, repeat the call with the same key: it returns the same booking instead of making a second one.
 - All or nothing: on any error nothing is booked. Correct the input with the customer and start again with a dry run.
-- Seats and baggage cannot be changed afterwards, so ask about them before booking.
+- Seats and baggage cannot be changed afterwards. Before the dry run, ask if the customer wants to choose seats and buy extra baggage, unless they already answered.
 
 ## When to call
 

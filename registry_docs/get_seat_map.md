@@ -24,7 +24,10 @@ This tool uses no connected account. Do not invent a token or pass a credential.
 
 ## When to call
 
-The customer wants to choose a seat, or asks about window, aisle or extra-legroom seats. Choosing a seat is optional.
+- The customer has picked a flight and fare, you asked if they want to choose seats, and they said yes. Always ask: seats cannot be changed after booking.
+- The customer asks about window, aisle or extra-legroom seats.
+
+Choosing a seat is optional. If the customer does not want to, go on without this tool.
 
 ## Parameters
 

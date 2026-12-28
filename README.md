@@ -144,9 +144,11 @@ Giờ bay là giờ địa phương của sân bay, có múi giờ (`2027-01-12T
 ```
 Khách: "Tôi muốn bay Hà Nội đi Sài Gòn ngày 12/1, 2 người lớn"
 search_flights {origin:"Hà Nội", destination:"Sài Gòn", departureDate:"2027-01-12", adults:2}
-  → liệt kê vài chuyến cho khách chọn (giờ, hãng, giá, hành lý)
-Khách chọn chuyến + hạng vé → agent hỏi từng hành khách: danh xưng, họ tên như trên giấy tờ, ngày sinh,
-  giấy tờ (nội địa: số CCCD; quốc tế: số hộ chiếu), có cần hành lý ký gửi thêm, muốn chọn ghế không;
+  → danh sách đánh số: mã chuyến, hãng, giờ, hạng vé, giá
+Khách chọn bằng số thứ tự hoặc mã chuyến + hạng vé ("VN214, STANDARD") → agent dùng flightId đầy đủ của chuyến đó.
+Agent hỏi muốn chọn ghế không (get_seat_map), có cần hành lý ký gửi thêm không (giá trong get_flight);
+  rồi hỏi từng hành khách: danh xưng, họ tên như trên giấy tờ, ngày sinh,
+  giấy tờ (nội địa: số CCCD; quốc tế: số hộ chiếu);
   rồi hỏi người liên hệ: SĐT (bắt buộc), tên, email (tuỳ chọn).
 create_booking {..., dryRun:true}
   → kiểm tra hết, trả về tổng tiền chính xác, chưa đặt gì. Agent đọc lại tóm tắt + tổng tiền, khách đồng ý thì:

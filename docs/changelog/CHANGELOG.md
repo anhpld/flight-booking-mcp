@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-28
+
+### Changed
+
+- The tool descriptions, guides and `instructions` tell the agent how to run the chat: show flights as a numbered list with the flight number, let the customer pick by number or flight number plus fare, pass the full `flightId` to the tools, then ask about seats and extra baggage before the passenger details. Run Setup again on Weaver to apply it.
+
 ## 2026-12-25
 
 ### Changed

@@ -93,7 +93,8 @@ export const TOOLS: ToolDefinition[] = [
     name: "search_flights",
     description:
       "Searches direct flights on a date, one way or round trip (returnDate). Ask the customer for origin, destination, date and passenger counts if not given. Resolve words like \"tomorrow\" from today's date in Vietnam; if you do not know it, call list_airports first and read `today`. " +
-      "Each flight lists its bookable fares with total price for all passengers; get_flight has the price breakdown and fare rules.",
+      "Each flight lists its bookable fares with total price for all passengers; get_flight has the price breakdown and fare rules. " +
+      "Show a numbered list with the flightNumber, times, fares and prices, and let the customer pick by number or flightNumber plus fare. Pass the full flightId of that flight to the other tools, never the flightNumber alone.",
     outputs: ["today", "currency", "passengers", "outbound", "inbound"],
     input: {
       origin: z.string().describe("IATA code or city, e.g. HAN or 'Hà Nội'"),
@@ -135,7 +136,7 @@ export const TOOLS: ToolDefinition[] = [
 
   define({
     name: "get_seat_map",
-    description: "Seat map of a flight per cabin: free and taken seat letters per row, window and aisle letters, extra-legroom rows and seat fees per fare.",
+    description: "Seat map of a flight per cabin: free and taken seat letters per row, window and aisle letters, extra-legroom rows and seat fees per fare. Once the customer has picked a flight and fare, ask if they want to choose seats, and call this if they do.",
     outputs: ["flightId", "flightNumber", "aircraft", "currency", "legend", "cabins"],
     input: { flightId },
     annotations: { title: "Seat map", ...read },
