@@ -357,3 +357,99 @@ describe("admin", () => {
     expectError(() => third.getBooking(b.pnr, "Le An"), "BOOKING_NOT_FOUND");
   });
 });
+
+describe("dry run required", () => {
+  const strict = () => {
+    let now = Date.UTC(2026, 11, 29, 3, 0, 0);
+    const service = new BookingService({ now: () => now, requireDryRun: true });
+    return { service, advance: (ms: number) => (now += ms) };
+  };
+  const input = (service: BookingService, overrides: Json = {}) => {
+    const flight = pickFlight(service, "HAN", "SGN", DATE);
+    return { segments: [{ flightId: flight.flightId, fareCode: "ECO" as const }], passengers: [adult("An", "Le")], contact, ...overrides };
+  };
+
+  it("refuses a real booking without a dry run and books nothing", () => {
+    const { service } = strict();
+    expectError(() => service.createBooking(input(service)), "DRY_RUN_REQUIRED");
+  });
+
+  it("books after a dry run of the same input, once", () => {
+    const { service } = strict();
+    const booking = input(service);
+    service.createBooking({ ...booking, dryRun: true });
+    const real: Json = service.createBooking({ ...booking, idempotencyKey: "k1" });
+    assert.ok(real.pnr);
+    expectError(() => service.createBooking({ ...booking, idempotencyKey: "k2" }), "DRY_RUN_REQUIRED");
+  });
+
+  it("refuses when the passenger data changed after the dry run", () => {
+    const { service } = strict();
+    service.createBooking({ ...input(service), dryRun: true });
+    expectError(() => service.createBooking(input(service, { passengers: [adult("Binh", "Le")] })), "DRY_RUN_REQUIRED");
+  });
+
+  it("refuses a dry run older than 30 minutes", () => {
+    const { service, advance } = strict();
+    const booking = input(service);
+    service.createBooking({ ...booking, dryRun: true });
+    advance(31 * 60_000);
+    expectError(() => service.createBooking(booking), "DRY_RUN_REQUIRED");
+  });
+
+  it("replays an earlier booking by idempotency key without a new dry run", () => {
+    const { service } = strict();
+    const booking = input(service);
+    service.createBooking({ ...booking, dryRun: true });
+    const first: Json = service.createBooking({ ...booking, idempotencyKey: "same" });
+    const again: Json = service.createBooking({ ...booking, idempotencyKey: "same" });
+    assert.equal(again.pnr, first.pnr);
+    assert.equal(again.idempotentReplay, true);
+  });
+
+  it("does not block the web channel", () => {
+    const { service } = strict();
+    const real: Json = service.createBooking(input(service), "WEB");
+    assert.ok(real.pnr);
+  });
+});
+
+describe("idempotency key scope", () => {
+  const setup = () => {
+    const service = new BookingService({ now: () => Date.UTC(2026, 11, 29, 3, 0, 0) });
+    const flight = pickFlight(service, "HAN", "SGN", DATE);
+    const base = { segments: [{ flightId: flight.flightId, fareCode: "ECO" as const }], passengers: [adult("An", "Le")], contact };
+    return { service, flight, base };
+  };
+
+  it("replays the same request under the same key", () => {
+    const { service, base } = setup();
+    const first: Json = service.createBooking({ ...base, idempotencyKey: "k" });
+    const again: Json = service.createBooking({ ...base, idempotencyKey: "k" });
+    assert.equal(again.pnr, first.pnr);
+    assert.equal(again.idempotentReplay, true);
+  });
+
+  it("refuses the same key for another passenger and books nothing", () => {
+    const { service, base } = setup();
+    service.createBooking({ ...base, idempotencyKey: "k" });
+    expectError(() => service.createBooking({ ...base, passengers: [adult("Binh", "Le")], idempotencyKey: "k" }), "IDEMPOTENCY_KEY_REUSED");
+  });
+
+  it("refuses the same key for another fare", () => {
+    const { service, base } = setup();
+    service.createBooking({ ...base, idempotencyKey: "k" });
+    expectError(
+      () => service.createBooking({ ...base, segments: [{ ...base.segments[0], fareCode: "STANDARD" as const }], idempotencyKey: "k" }),
+      "IDEMPOTENCY_KEY_REUSED",
+    );
+  });
+
+  it("keeps replaying a key stored without a fingerprint (older state)", () => {
+    const { service, base } = setup();
+    const first: Json = service.createBooking({ ...base, idempotencyKey: "old" });
+    (service as unknown as { state: { idempotencyFingerprint: Record<string, string> } }).state.idempotencyFingerprint = {};
+    const again: Json = service.createBooking({ ...base, passengers: [adult("Binh", "Le")], idempotencyKey: "old" });
+    assert.equal(again.pnr, first.pnr);
+  });
+});

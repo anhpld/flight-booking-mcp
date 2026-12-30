@@ -6,6 +6,7 @@ import { after, before, describe, it } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { createApp } from "../src/app.js";
+import { BookingService } from "../src/service.js";
 import { TOOLS, callTool } from "../src/tools/index.js";
 import { DAY } from "../src/util.js";
 import { adult, contact, makeService, pickFlight, type Json } from "./helpers.js";
@@ -260,8 +261,20 @@ describe("Weaver guides", () => {
     run("cancel_booking", { pnr, name: "Someone Else" });
     run("cancel_booking", { pnr, name: "le an", reason: "test" });
     run("cancel_booking", { pnr, name: "le an" });
+    book([an], { idempotencyKey: "reuse-key" });
+    book([an], { idempotencyKey: "reuse-key", segments: [segment(flight, "ECO")] });
     advance(60 * DAY);
     book([an]);
+
+    // A service that requires a dry run first refuses a real booking that has none.
+    const strict = new BookingService({ now: () => Date.UTC(2026, 11, 29, 3, 0, 0), requireDryRun: true });
+    const strictFlight = pickFlight(strict, "HAN", "SGN", day);
+    const refused = JSON.parse(
+      callTool(strict, "create_booking", { segments: [{ flightId: strictFlight.flightId, fareCode: "STANDARD" }], contact, passengers: [an] }).content[0].text,
+    ) as Json;
+    assert.equal(refused.error.error_code, "DRY_RUN_REQUIRED");
+    assert.equal(refused.error.retryable, codes.get("DRY_RUN_REQUIRED"));
+    seen.get("create_booking")!.add("DRY_RUN_REQUIRED");
 
     for (const tool of TOOLS) {
       const table = section(read(`registry_docs/${tool.name}.md`).replace(/\r\n/g, "\n"), "Error codes");

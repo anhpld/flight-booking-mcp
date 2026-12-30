@@ -28,7 +28,7 @@ export async function storageFromEnv(): Promise<Storage | undefined> {
 
 export async function serviceFromEnv(): Promise<{ service: BookingService; storage?: Storage }> {
   const storage = await storageFromEnv();
-  return { service: new BookingService({ storage }), storage };
+  return { service: new BookingService({ storage, requireDryRun: process.env.REQUIRE_DRY_RUN !== "false" }), storage };
 }
 
 /** On SIGTERM/SIGINT (e.g. a redeploy), wait for pending S3 writes (at most 10 s) before exiting. */

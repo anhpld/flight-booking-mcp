@@ -1,4 +1,4 @@
-import { randomInt } from "node:crypto";
+import { createHash, randomInt } from "node:crypto";
 import {
   AIRCRAFT,
   AIRLINE_BY_CODE,
@@ -187,6 +187,8 @@ interface State {
   customFlights: CustomFlightDef[];
   flightOverrides: Record<string, FlightOverride>;
   idempotency: Record<string, string>;
+  /** What each key booked, so a key is never replayed for a different request. Keys from older state files have none. */
+  idempotencyFingerprint: Record<string, string>;
   ticketSeq: number;
 }
 
@@ -206,6 +208,30 @@ export interface ServiceOptions {
   storage?: Storage;
   /** Shorthand for storage: new FileStorage(dataFile). */
   dataFile?: string;
+  /** A real booking on the MCP channel needs a dry run of the same input in the last 30 minutes. */
+  requireDryRun?: boolean;
+}
+
+/** The part of a booking request that decides what is booked: the key and dryRun are not part of it. */
+function requestFingerprint(input: CreateBookingInput): string {
+  const text = stableJson({
+    segments: (input.segments ?? []).map((s) => ({ flightId: s.flightId, fareCode: s.fareCode })),
+    passengers: input.passengers,
+    contact: input.contact,
+  });
+  return createHash("sha256").update(text).digest("hex");
+}
+
+const DRY_RUN_TTL_MS = 30 * 60_000;
+
+/** JSON with sorted keys, so the same booking input always gives the same text. */
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+  if (value && typeof value === "object") {
+    const o = value as Record<string, unknown>;
+    return `{${Object.keys(o).filter((k) => o[k] !== undefined).sort().map((k) => `${JSON.stringify(k)}:${stableJson(o[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
 }
 
 const VN_OFFSET = 7;
@@ -217,7 +243,7 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ADULT_TITLES: Title[] = ["MR", "MRS", "MS"];
 const CHILD_TITLES: Title[] = ["MSTR", "MISS"];
 
-const emptyState = (): State => ({ bookings: [], customFlights: [], flightOverrides: {}, idempotency: {}, ticketSeq: 0 });
+const emptyState = (): State => ({ bookings: [], customFlights: [], flightOverrides: {}, idempotency: {}, idempotencyFingerprint: {}, ticketSeq: 0 });
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const iso = (ms: number) => new Date(ms).toISOString();
 const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
@@ -226,11 +252,14 @@ export class BookingService {
   private state: State;
   private readonly clock: () => number;
   private readonly storage?: Storage;
+  private readonly requireDryRun: boolean;
+  private readonly dryRuns = new Map<string, number>();
   private readonly seatCache = new Map<string, SeatInfo[]>();
   private readonly baselineCache = new Map<string, Set<string>>();
 
   constructor(options: ServiceOptions = {}) {
     this.clock = options.now ?? Date.now;
+    this.requireDryRun = options.requireDryRun ?? false;
     this.storage = options.storage ?? (options.dataFile ? new FileStorage(options.dataFile) : undefined);
     const saved = this.storage?.load() as Partial<State> | undefined;
     this.state = this.load(saved);
@@ -410,7 +439,16 @@ export class BookingService {
     if (input.idempotencyKey && !input.dryRun) {
       const pnr = this.state.idempotency[input.idempotencyKey];
       const existing = pnr && this.state.bookings.find((b) => b.pnr === pnr);
-      if (existing) return { ...this.bookingView(existing), idempotentReplay: true };
+      if (existing) {
+        const stored = this.state.idempotencyFingerprint[input.idempotencyKey];
+        if (stored !== undefined && stored !== requestFingerprint(input)) {
+          throw new BookingError(
+            "IDEMPOTENCY_KEY_REUSED",
+            "This idempotencyKey already booked a different request. Nothing was booked. Use a new idempotencyKey for every new booking.",
+          );
+        }
+        return { ...this.bookingView(existing), idempotentReplay: true };
+      }
     }
     if (!Array.isArray(input.segments) || input.segments.length < 1 || input.segments.length > 4) {
       throw new BookingError("INVALID_ITINERARY", "A booking needs 1 to 4 segments.");
@@ -489,6 +527,23 @@ export class BookingService {
     );
     booking.seats = seatRequests.length ? this.planSeats(booking, seatRequests) : [];
     booking.baggage = baggageRequests.length ? this.planBaggage(booking, baggageRequests).filter((b) => b.extraKg > 0) : [];
+    const fingerprint = stableJson({
+      segments: segments.map((s) => ({ flightId: s.flightId, fareCode: s.fareCode })),
+      passengers: booking.passengers,
+      contact: booking.contact,
+      seats: booking.seats,
+      baggage: booking.baggage,
+    });
+    if (this.requireDryRun && channel === "MCP") {
+      for (const [key, at] of this.dryRuns) if (now - at > DRY_RUN_TTL_MS) this.dryRuns.delete(key);
+      if (input.dryRun) this.dryRuns.set(fingerprint, now);
+      else if (!this.dryRuns.delete(fingerprint)) {
+        throw new BookingError(
+          "DRY_RUN_REQUIRED",
+          "Nothing was booked. Call create_booking with this same input and dryRun true first, read the passengers, flights and total to the customer, and book for real only after an explicit yes.",
+        );
+      }
+    }
     if (input.dryRun) {
       // Everything passed: show the exact price without storing anything or issuing tickets.
       const { pnr: _pnr, status: _status, createdAt: _c, nextActions: _n, ...preview } = this.bookingView(booking);
@@ -506,7 +561,10 @@ export class BookingService {
       ticketNumber: `${prefix}${String(2_400_000_000 + ++this.state.ticketSeq).padStart(10, "0")}`,
     }));
     this.state.bookings.push(booking);
-    if (input.idempotencyKey) this.state.idempotency[input.idempotencyKey] = booking.pnr;
+    if (input.idempotencyKey) {
+      this.state.idempotency[input.idempotencyKey] = booking.pnr;
+      this.state.idempotencyFingerprint[input.idempotencyKey] = requestFingerprint(input);
+    }
     this.save();
     return this.bookingView(booking);
   }

@@ -10,6 +10,8 @@
     { "error_code": "INVALID_ITINERARY", "retryable": false, "when": "Same flight twice, or segments not in travel order with 60 minutes between them" },
     { "error_code": "FLIGHT_NOT_BOOKABLE", "retryable": false, "when": "Less than 45 minutes before departure" },
     { "error_code": "FARE_NOT_AVAILABLE", "retryable": false, "when": "The flight does not sell this fare" },
+    { "error_code": "DRY_RUN_REQUIRED", "retryable": false, "when": "A real booking without a dry run of the same input in the last 30 minutes" },
+    { "error_code": "IDEMPOTENCY_KEY_REUSED", "retryable": false, "when": "The idempotencyKey already booked a different request" },
     { "error_code": "SOLD_OUT", "retryable": false, "when": "Not enough seats left in this fare" },
     { "error_code": "INVALID_NAME", "retryable": false, "when": "Passenger name has characters a ticket cannot carry" },
     { "error_code": "INVALID_TITLE", "retryable": false, "when": "Title does not fit the passenger type" },

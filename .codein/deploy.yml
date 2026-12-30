@@ -1,0 +1,13 @@
+version: 2
+kind: web
+build:
+  dockerfile: Dockerfile
+  context: .
+app:
+  port: 8000
+  health: /health
+  env:
+    ENABLE_ADMIN: "false"
+    DATA_FILE: memory
+resources:
+  memory: 256m

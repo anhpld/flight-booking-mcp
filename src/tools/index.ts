@@ -2,7 +2,7 @@
 import { z } from "zod";
 import { AIRLINES } from "../data.js";
 import { ERROR_CODES, RPC, RpcError, contractCode, errorEnvelope } from "../errors/index.js";
-import { createBookingShape, date } from "../schemas.js";
+import { createBookingShape, date, stated } from "../schemas.js";
 import type { BookingService } from "../service.js";
 import { BookingError, localDate } from "../util.js";
 
@@ -97,10 +97,10 @@ export const TOOLS: ToolDefinition[] = [
       "Show a numbered list with the flightNumber, times, fares and prices, and let the customer pick by number or flightNumber plus fare. Pass the full flightId of that flight to the other tools, never the flightNumber alone.",
     outputs: ["today", "currency", "passengers", "outbound", "inbound"],
     input: {
-      origin: z.string().describe("IATA code or city, e.g. HAN or 'Hà Nội'"),
-      destination: z.string().describe("IATA code or city, e.g. SGN or 'Sài Gòn'"),
-      departureDate: date("Local departure date"),
-      returnDate: date("Local departure date of the return flight").optional(),
+      origin: stated(z.string(), "IATA code or city the customer departs from, e.g. HAN or 'Hà Nội'"),
+      destination: stated(z.string(), "IATA code or city the customer flies to, e.g. SGN or 'Sài Gòn'"),
+      departureDate: stated(date("Local departure date"), "Local departure date (YYYY-MM-DD) the customer named, such as a date or 'tomorrow'"),
+      returnDate: stated(date("Local departure date of the return flight"), "Local date (YYYY-MM-DD) of the return flight the customer named").optional(),
       adults,
       children,
       infants,
@@ -147,6 +147,7 @@ export const TOOLS: ToolDefinition[] = [
     name: "create_booking",
     description:
       "Books the chosen flights (one way, round trip or connecting legs) for all passengers. Ask the customer for every passenger detail and the contact phone; never guess or invent a value. " +
+      "dateOfBirth must be a past date as YYYY-MM-DD; if the customer gives no year or only two digits, ask again, and the age on the first flight date must match the passenger type. " +
       "First call with dryRun true: it validates everything and returns the exact total without booking. Read it back and wait for an explicit yes, then call again with dryRun false and an idempotencyKey: the booking is confirmed and ticketed at once, no payment is taken. On any error nothing is booked.",
     outputs: ["dryRun", "valid", ...BOOKING_FIELDS, "idempotentReplay", "cancelledAt", "cancelReason", "refund"],
     input: createBookingShape,
